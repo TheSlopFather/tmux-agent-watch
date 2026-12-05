@@ -22,13 +22,17 @@ def load():
 
 
 def eq(got, want, label):
+    check(got == want, label, f'(got {got!r}, want {want!r})')
+
+
+def check(cond, label, detail=''):
     global _N
     _N += 1
-    if got == want:
+    if cond:
         if _V:
             print(f'  ok   {label}')
     else:
-        print(f'  FAIL {label}  (got {got!r}, want {want!r})')
+        print(f'  FAIL {label}  {detail}')
         _FAILS.append(label)
 
 
@@ -151,6 +155,60 @@ def test_done_latch():
         eq(got, want, f'done-latch: {label}')
 
 
+def test_nonblocking_flash_while_probe_hangs():
+    """A hung SSH probe must not stop the flash loop. remote_probe is monkeypatched
+    to hang; a 'wait' window must keep toggling @agentwatch_blink regardless."""
+    import threading
+    import signal
+    m = load()
+    with Server() as s:
+        s.tmux('new-session', '-d', '-s', 't', '-n', 'w', '-x', '80', '-y', '24')
+        # Monkeypatch: scan returns a 'wait' window and registers a fake target so
+        # the prober calls probe_due -> remote_probe (hung). scan itself is instant.
+        W = s.tmux('display-message', '-p', '#{window_id}').stdout.strip()
+
+        def fake_scan(socket, **kw):
+            out = kw.get('targets_out')
+            if out is not None:
+                d, lk = out
+                ctx = lk if lk is not None else __import__('contextlib').nullcontext()
+                with ctx:
+                    d.clear()
+                    d['fake'] = {'host': 'hung.invalid', 'opts': []}
+            return {W: ('wait', 'r', False)}
+
+        hung = threading.Event()
+
+        def hung_probe(target):
+            hung.set()
+            time.sleep(60)  # simulate a host that never answers
+            return [], 'timeout', 0
+
+        m.scan = fake_scan
+        m.remote_probe = hung_probe
+
+        samples = []
+
+        def sampler():
+            # wait until the prober is actually stuck in a probe, then sample blink
+            hung.wait(timeout=10)
+            for _ in range(8):
+                samples.append(s.tmux('show-option', '-gv', '@agentwatch_blink').stdout.strip())
+                time.sleep(0.5)
+            s.tmux('kill-server')
+            os.kill(os.getpid(), signal.SIGINT)
+
+        threading.Thread(target=sampler, daemon=True).start()
+        try:
+            m.run_watch(s.sock)
+        except KeyboardInterrupt:
+            pass
+        toggles = sum(1 for a, b in zip(samples, samples[1:]) if a != b)
+        check(hung.is_set(), 'nonblocking: probe actually hung')
+        check(toggles >= 2, 'nonblocking: flash kept toggling while probe hung',
+              f'(blink samples={samples})')
+
+
 def main():
     if not subprocess.run(['sh', '-c', 'command -v tmux'],
                           capture_output=True).returncode == 0:
@@ -158,7 +216,8 @@ def main():
         return 0
     print('tmux-agent-watch integration tests')
     for t in (test_native_lifecycle_clear, test_native_not_false_stale,
-              test_emoji_map, test_done_latch):
+              test_emoji_map, test_done_latch,
+              test_nonblocking_flash_while_probe_hangs):
         t()
     print(f'\n{_N - len(_FAILS)}/{_N} checks passed'
           + (f'; {len(_FAILS)} FAILED' if _FAILS else ''))

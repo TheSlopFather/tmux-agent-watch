@@ -12,10 +12,12 @@ hidden windows, without installing software on the remote host.
 Requires Python 3, tmux, and SSH on the base host.
 """
 import argparse
+import contextlib
 import json
 import fcntl
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import threading
 import os
 from pathlib import Path
 import re
@@ -65,6 +67,10 @@ FLASH_ON = '#{?#{&&:' + FLASH_WHEN + ',#{==:#{@agentwatch_blink},on}},#[reverse]
 FLASH_OFF = '#{?' + FLASH_WHEN + ',#[noreverse],}'
 BLINK_PERIOD = 0.5
 INTERVAL = 2.0
+# How often the background prober wakes to refresh due remote targets. Probing
+# itself is still gated by REMOTE_INTERVAL per target; this is just the heartbeat
+# that decouples SSH latency from the render loop.
+PROBER_TICK = 1.0
 # Consecutive scans an active→idle demotion (e.g. work→ready) must persist
 # before it is applied, so a brief spinner-less gap mid-turn doesn't flicker
 # the emoji. Escalations apply immediately.
@@ -1097,8 +1103,44 @@ def _screen_stale(state, reason, key, screen, stale_memory, stale_after, now):
     return state, reason
 
 
+def probe_due(targets, remote_cache, ri, force=False, lock=None):
+    """Probe every *due* remote target in parallel and fold results into
+    remote_cache (keyed by target). Safe to run on a background thread: a slow or
+    hung host only delays THIS call, never the render loop that reads the cache.
+    `lock` guards the shared cache across threads (None => single-threaded)."""
+    ctx = lock if lock is not None else contextlib.nullcontext()
+    now = time.monotonic()
+    with ctx:
+        due = {k: targets[k] for k in targets
+               if force or k not in remote_cache or now - remote_cache[k][0] >= ri}
+    if due:
+        with ThreadPoolExecutor(max_workers=min(8, len(due))) as pool:
+            futures = {pool.submit(remote_probe, t): k for k, t in due.items()}
+            for future in as_completed(futures):
+                k = futures[future]
+                try:
+                    data, error, sockets = future.result()
+                except Exception as exc:
+                    data, error, sockets = [], f'remote probe error: {exc}', 0
+                t2 = time.monotonic()
+                with ctx:
+                    prev = remote_cache.get(k)
+                    if not error and data is not None:
+                        remote_cache[k] = (t2, data, '', sockets, t2)
+                    elif prev and prev[4] is not None and prev[1] and t2 - prev[4] <= REMOTE_GRACE:
+                        # Transient failure within grace: reuse the last good data.
+                        remote_cache[k] = (t2, prev[1], error, prev[3], prev[4])
+                    else:
+                        remote_cache[k] = (t2, [], error, sockets, prev[4] if prev else None)
+    with ctx:
+        for k in list(remote_cache):
+            if k not in targets:
+                remote_cache.pop(k, None)
+
+
 def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memory=None,
-         remote_interval=None, stale_memory=None, stale_after=None):
+         remote_interval=None, stale_memory=None, stale_after=None,
+         probe=True, targets_out=None):
     panes = list_panes(socket)
     if panes is None:
         return None
@@ -1215,32 +1257,17 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
         pane_info.append((pane, window, name, command, found,
                           list(dict.fromkeys(keys)), direct, nested_count))
 
-    # Probe distinct remote targets in parallel so a broken host does not
-    # stall other panes. All remote tmux windows are captured independently
-    # of which window the interactive remote client has selected.
-    due = {key: target for key, target in targets.items()
-           if force_remote or key not in remote_cache or now - remote_cache[key][0] >= ri}
-    if due:
-        with ThreadPoolExecutor(max_workers=min(8, len(due))) as pool:
-            futures = {pool.submit(remote_probe, target): key for key, target in due.items()}
-            for future in as_completed(futures):
-                key = futures[future]
-                try:
-                    data, error, sockets = future.result()
-                except Exception as exc:
-                    data, error, sockets = [], f'remote probe error: {exc}', 0
-                prev = remote_cache.get(key)
-                if not error and data is not None:
-                    remote_cache[key] = (now, data, '', sockets, now)
-                elif prev and prev[4] is not None and prev[1] and now - prev[4] <= REMOTE_GRACE:
-                    # Transient failure within grace: reuse the last good data.
-                    remote_cache[key] = (now, prev[1], error, prev[3], prev[4])
-                else:
-                    remote_cache[key] = (now, [], error, sockets,
-                                         prev[4] if prev else None)
-    for key in list(remote_cache):
-        if key not in targets:
-            remote_cache.pop(key, None)
+    # Publish the discovered targets so a background prober can refresh them
+    # off the render path; the daemon passes targets_out=(dict, lock).
+    if targets_out is not None:
+        out_dict, out_lock = targets_out
+        with (out_lock if out_lock is not None else contextlib.nullcontext()):
+            out_dict.clear()
+            out_dict.update(targets)
+    # When probing inline (e.g. `check`), refresh the cache now. The daemon runs
+    # this on a background thread instead, so a broken host can't stall rendering.
+    if probe:
+        probe_due(targets, remote_cache, ri, force=force_remote)
 
     for pane, window, name, command, found, keys, direct, nested_count in pane_info:
         if show:
@@ -1272,9 +1299,11 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
                         print('    Check the remote tmux user, TMUX_TMPDIR or custom -S socket.')
                 # Past the grace window with no data: the tier is unreachable.
                 # Surface 🔴 disconnected (not blank, not a stale agent state) so an
-                # unreachable host never misrepresents its agents. Recovers on the
-                # next successful probe.
-                found.append(('disconnected', f'remote {target["host"]} unreachable: {error}'))
+                # unreachable host never misrepresents its agents. 'not probed' is
+                # the pending sentinel (a freshly discovered target the prober
+                # hasn't reached yet) — stay quiet, don't flash a transient 🔴.
+                if error != 'not probed':
+                    found.append(('disconnected', f'remote {target["host"]} unreachable: {error}'))
                 continue
             (rstate, rreason), counts, details, rdone = remote_states(data, remote_memory, key)
             if rstate:
@@ -1371,19 +1400,38 @@ def run_watch(socket):
         signal.signal(signal.SIGTERM, shutdown)
         signal.signal(signal.SIGINT, shutdown)
         old = {}
-        remote_cache = {}
-        remote_memory = {}
-        stale_memory = {}    # window -> (content hash, first-seen time) for ⚠️ stale
+        remote_cache = {}    # shared with the prober thread (per-key atomic R/W)
+        rtargets = {}        # targets the main scan discovered, for the prober
+        rlock = threading.Lock()
+        remote_memory = {}   # main-thread only (hidden-pane fingerprint memory)
+        stale_memory = {}    # per agent-instance freeze timers for ⚠️ stale
         demote_pending = {}
         done_seen = set()    # local ✅ you've viewed; retired when you leave the tab
         done_remote = set()  # ✅ mirrored from an upper tier; tracks that tier
         hard_failures = 0
         blink_phase = False
+
+        # Remote SSH probing runs OFF the render path: a slow or hung host only
+        # delays this thread, never local detection, state writes, or flashing.
+        def prober():
+            while live:
+                try:
+                    with rlock:
+                        tg = dict(rtargets)
+                    if tg:
+                        probe_due(tg, remote_cache, remote_interval_for(socket), lock=rlock)
+                except Exception:
+                    pass  # a probe error must never take down monitoring
+                time.sleep(PROBER_TICK)
+        prober_thread = threading.Thread(target=prober, name='aw-prober', daemon=True)
+        prober_thread.start()
+
         try:
             while live:
                 try:
                     windows = scan(socket, remote_cache=remote_cache,
-                                   remote_memory=remote_memory,
+                                   remote_memory=remote_memory, probe=False,
+                                   targets_out=(rtargets, rlock),
                                    remote_interval=remote_interval_for(socket),
                                    stale_memory=stale_memory,
                                    stale_after=stale_after_for(socket))

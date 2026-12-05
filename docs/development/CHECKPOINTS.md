@@ -16,7 +16,7 @@ Fixes (each: failing test → smallest fix → green → small commit):
 1. [x] Authoritative remote state propagation (+ watcher-liveness freshness guard)
 2. [x] Native + screen complementary; kill false staleness on native panes
 3. [x] Per-agent (per-pane) progress/freshness tracking
-4. [ ] Nonblocking remote polling (background prober thread)  ← land last
+4. [x] Nonblocking remote polling (background prober thread)  ← land last
 5. [x] Native-state lifecycle validation (process identity + TTL)
 6. [x] Completion-transition correctness (no ✅ on denied/cancelled/error)
 7. [x] 🔴 disconnected state for hard-down tiers
