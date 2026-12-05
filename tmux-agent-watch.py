@@ -12,10 +12,12 @@ hidden windows, without installing software on the remote host.
 Requires Python 3, tmux, and SSH on the base host.
 """
 import argparse
+import contextlib
 import json
 import fcntl
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import threading
 import os
 from pathlib import Path
 import re
@@ -36,7 +38,7 @@ CLAUDE_HOOK_MARKER = '.local/bin/tmux-agent-watch" event '
 MARK_START = '# >>> tmux-agent-watch base-only >>>'
 MARK_END = '# <<< tmux-agent-watch base-only <<<' 
 # Tab emoji, checked in display-priority order: ✋ wait, 💥 error, ⚠️ stale,
-# ⚙️ tool, 👨‍💻 work (generating), ⏳ subagents, ✅ done, 🧑‍🔧 ready. ✅ "done" is an
+# ⚙️ tool, 👨‍💻 work (generating), ⏳ subagents, 🔴 disconnected, ✅ done, 🧑‍🔧 ready. ✅ "done" is an
 # overlay carried by @agentwatch_done (set when the agent finished a turn) on top
 # of the ready state; it shows a steady ✅ until you've viewed the tab and
 # navigated away again (then it reverts to 🧑‍🔧 ready).
@@ -46,8 +48,9 @@ WINDOW_FLAG = ('#{?#{==:#{@agentwatch_state},wait}, ✋,'
                '#{?#{==:#{@agentwatch_state},tool}, ⚙️,'
                '#{?#{==:#{@agentwatch_state},work}, 👨‍💻,'
                '#{?#{==:#{@agentwatch_state},subagents}, ⏳,'
+               '#{?#{==:#{@agentwatch_state},disconnected}, 🔴,'
                '#{?#{==:#{@agentwatch_done},on}, ✅,'
-               '#{?#{==:#{@agentwatch_state},ready}, 🧑‍🔧,}}}}}}}}')
+               '#{?#{==:#{@agentwatch_state},ready}, 🧑‍🔧,}}}}}}}}}')
 # Flashing is reserved for information you must act on NOW: an agent waiting on
 # you (state==wait) or one that errored/crashed (state==error). The busy and ✅
 # done states are informational, so they do NOT flash. Rather than the SGR blink
@@ -64,6 +67,10 @@ FLASH_ON = '#{?#{&&:' + FLASH_WHEN + ',#{==:#{@agentwatch_blink},on}},#[reverse]
 FLASH_OFF = '#{?' + FLASH_WHEN + ',#[noreverse],}'
 BLINK_PERIOD = 0.5
 INTERVAL = 2.0
+# How often the background prober wakes to refresh due remote targets. Probing
+# itself is still gated by REMOTE_INTERVAL per target; this is just the heartbeat
+# that decouples SSH latency from the render loop.
+PROBER_TICK = 1.0
 # Consecutive scans an active→idle demotion (e.g. work→ready) must persist
 # before it is applied, so a brief spinner-less gap mid-turn doesn't flicker
 # the emoji. Escalations apply immediately.
@@ -94,11 +101,14 @@ LEGACY_AGENTWATCH_KEY = HOME / '.ssh' / 'agentwatch'
 # MOST urgent state of any agent beneath it. The active turn is split into finer
 # states; "stale" (an active turn whose screen has frozen) and "error" are the
 # attention-worthy escalations; "done" is a per-window overlay on ready (latched
-# when a window fell from an active state to ready). Full VISIBLE roll-down:
-#   ✋ wait > 💥 error > ⚠️ stale > ⚙️ tool > 👨‍💻 work > ⏳ subagents > ✅ done > 🧑‍🔧 ready
-#   (needs you)        (something wrong)      (busy: generating / tool / sub-agents)   (idle)
-PRIORITY = {'': 0, 'ready': 1, 'subagents': 2, 'work': 3, 'tool': 4,
-            'stale': 5, 'error': 6, 'wait': 7}
+# when a window fell from an active state to ready). "disconnected" marks a tier
+# whose monitoring connection is down (we can't see its agents — not idle, not a
+# failure of theirs); it outranks idle so a dead tier never looks ready, but sits
+# below any state we can still observe. Full VISIBLE roll-down:
+#   ✋ wait > 💥 error > ⚠️ stale > ⚙️ tool > 👨‍💻 work > ⏳ subagents > 🔴 disconnected > ✅ done > 🧑‍🔧 ready
+#   (needs you)        (something wrong)      (busy)                     (unreachable)      (idle)
+PRIORITY = {'': 0, 'ready': 1, 'disconnected': 2, 'subagents': 3, 'work': 4,
+            'tool': 5, 'stale': 6, 'error': 7, 'wait': 8}
 
 # Read-only remote inventory. The login tmux server is not necessarily the
 # default socket: users commonly run tmux -L or -S. Search own UID's tmux
@@ -146,16 +156,29 @@ agent_under_root() {
     }
   }'
 }
+# Is a watcher daemon publishing authoritative @agentwatch_state for this socket?
+# The base trusts the remote's state only when so (a freshness guard); otherwise
+# it re-classifies the captured screen, as older/watcher-less tiers require.
+watcher_alive() {
+  s="$1"
+  command -v ps >/dev/null 2>&1 || { printf 0; return; }
+  case "$s" in default) pat='tmux-agent-watch _watch' ;; *) pat="tmux-agent-watch _watch $s" ;; esac
+  if ps -eo args= 2>/dev/null | grep -F "$pat" | grep -qv 'grep'; then printf 1; else printf 0; fi
+}
 # Always enumerate *all* windows, never rely on selected/active client.
 emit_panes() {
   sock="$1"
+  fields='#{pane_id}@@AWF@@#{session_name}@@AWF@@#{window_name}@@AWF@@#{pane_current_command}@@AWF@@#{pane_title}@@AWF@@#{window_active}@@AWF@@#{pane_pid}@@AWF@@#{@agentwatch_done}@@AWF@@#{@agentwatch_state}@@AWF@@#{@agentwatch_native_state}'
   if [ "$sock" = default ]; then
-    inventory="$("$TMUX_BIN" list-panes -a -F '#{pane_id}@@AWF@@#{session_name}@@AWF@@#{window_name}@@AWF@@#{pane_current_command}@@AWF@@#{pane_title}@@AWF@@#{window_active}@@AWF@@#{pane_pid}@@AWF@@#{@agentwatch_done}' 2>/dev/null)" || return 1
+    inventory="$("$TMUX_BIN" list-panes -a -F "$fields" 2>/dev/null)" || return 1
   else
-    inventory="$("$TMUX_BIN" -S "$sock" list-panes -a -F '#{pane_id}@@AWF@@#{session_name}@@AWF@@#{window_name}@@AWF@@#{pane_current_command}@@AWF@@#{pane_title}@@AWF@@#{window_active}@@AWF@@#{pane_pid}@@AWF@@#{@agentwatch_done}' 2>/dev/null)" || return 1
+    inventory="$("$TMUX_BIN" -S "$sock" list-panes -a -F "$fields" 2>/dev/null)" || return 1
   fi
   [ -n "$inventory" ] || return 1
-  printf '\036AWSOCK\t%s\n' "$sock"
+  # Report whether a watcher daemon for this socket is live, so the base can
+  # trust the published @agentwatch_state (authoritative) instead of re-scraping
+  # screens — but only from a healthy, compatible tier.
+  printf '\036AWSOCK\t%s\t%s\n' "$sock" "$(watcher_alive "$sock")"
   # Split on a PRINTABLE sentinel, never a raw control byte: tmux < 3.6
   # (e.g. 3.5a) octal-escapes non-printable bytes in -F output (\034),
   # which breaks IFS field splitting on the remote host.
@@ -168,10 +191,12 @@ emit_panes() {
     title=${rest%%@@AWF@@*};  rest=${rest#*@@AWF@@}
     active=${rest%%@@AWF@@*}; rest=${rest#*@@AWF@@}
     pid=${rest%%@@AWF@@*};    rest=${rest#*@@AWF@@}
-    done=$rest
+    done=${rest%%@@AWF@@*};   rest=${rest#*@@AWF@@}
+    state=${rest%%@@AWF@@*};  rest=${rest#*@@AWF@@}
+    native=$rest
     case "$pane" in %*) ;; *) continue ;; esac
     agent="$(agent_under_root "$pid" | head -n 1)"
-    printf '\036AWP\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pane" "$sess" "$name" "$cmd" "$title" "$active" "$agent" "$done"
+    printf '\036AWP\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pane" "$sess" "$name" "$cmd" "$title" "$active" "$agent" "$done" "$state" "$native"
     if [ "$sock" = default ]; then
       "$TMUX_BIN" capture-pane -p -J -t "$pane" 2>/dev/null ||
         "$TMUX_BIN" capture-pane -p -t "$pane" 2>/dev/null ||
@@ -303,6 +328,13 @@ ERROR = re.compile(r'(?im)^\s*(?:⎿\s*|[●•]\s*|✗\s*|✘\s*)?'
                    r'fatal(?: error)?:|thread .*panicked|segmentation fault|'
                    r'traceback \(most recent call last\)|'
                    r'(?:unhandled|uncaught) (?:exception|error))\b')
+# A turn that was interrupted/cancelled and returned to idle — NOT a completed
+# task. Anchored to explicit result-line markers (not loose prose) so it suppress
+# a false ✅ done without eating real completions. Detecting a *silently*
+# cancelled turn (no marker) is an agent-adapter concern (Phase 3).
+CANCELLED = re.compile(r'(?im)^\s*(?:⎿\s*)?(?:interrupted|cancell?ed|aborted)\b'
+                       r'|\binterrupted\b[^\n]*what should'
+                       r'|request (?:was )?(?:cancell?ed|interrupted)')
 # A turn whose captured screen has not changed for this long is treated as ⚠️
 # stale (possibly hung): a live turn's spinner/timer animates every scan, so a
 # frozen screen means nothing is actually progressing. Tunable per tier with
@@ -465,6 +497,9 @@ def classify(screen, name='', command=''):
     # else plain 👨‍💻 generating. Applied wherever a turn is detected below.
     wsub = ('subagents' if SUBAGENTS.search(focus)
             else 'tool' if TOOL.search(focus) else 'work')
+    # An idle screen reached via an interrupted/cancelled turn is NOT a completed
+    # task; tag the reason so the done-latch won't show ✅ for it.
+    idle_tag = ' [interrupted]' if CANCELLED.search(focus) else ''
     # 💥 error: a crash/failure banner with NO live interrupt affordance (a turn
     # actively working, interruptible, is never an error even if "error" is on
     # screen). Checked before the work branches so it outranks them.
@@ -495,9 +530,9 @@ def classify(screen, name='', command=''):
     # box-drawing/spinner/sigil glyphs) or the original bare form.
     if hermes and (re.search(r'(?im)^\W*ready\b', hermes_status)
                    or re.search(r'(?im)^\s*ready\s*(?:[·|].*)?$', hermes_status)):
-        return 'ready', 'Hermes TUI ready status'
+        return 'ready', 'Hermes TUI ready status' + idle_tag
     if composer and (agent or any('shift+tab to cycle' in l.lower() for l in tail_lines)):
-        return 'ready', 'visible agent input composer'
+        return 'ready', 'visible agent input composer' + idle_tag
     if agent and BUSY.search(recent):
         return wsub, 'visible agent busy indicator'
     return '', 'no current agent state detected'
@@ -508,6 +543,12 @@ def native_state(socket, pane):
                   '@agentwatch_native_state')
     value = r.stdout.strip() if r.returncode == 0 else ''
     return value if value in ('ready', 'work', 'wait') else ''
+
+
+def clear_native(socket, pane):
+    """Unset a pane's native state (used when the agent that set it is gone)."""
+    tmux_call(socket, 'set-option', '-p', '-u', '-t', pane,
+              '@agentwatch_native_state')
 
 
 def saved_remote_links():
@@ -840,10 +881,13 @@ def parse_remote_records(output, session_filter=None):
         return []
     rows = []
     current_socket = 'unknown'
+    socket_alive = False  # is a watcher publishing authoritative state for it?
     segments = output.split('\x1e')
     for index, segment in enumerate(segments):
         if segment.startswith('AWSOCK\t'):
-            current_socket = segment.split('\n', 1)[0][7:]
+            parts = segment.split('\n', 1)[0][7:].split('\t')
+            current_socket = parts[0]
+            socket_alive = len(parts) >= 2 and parts[1] == '1'
         elif segment.startswith('AWP\t'):
             head, sep, rest = segment.partition('\n')
             cells = head[4:].split('\t')
@@ -853,10 +897,13 @@ def parse_remote_records(output, session_filter=None):
             active = cells[5] if len(cells) >= 6 else '1'
             proc_agent = cells[6] if len(cells) >= 7 else ''
             remote_done = cells[7] if len(cells) >= 8 else ''
+            remote_state = cells[8] if len(cells) >= 9 else ''
+            remote_native = cells[9] if len(cells) >= 10 else ''
             screen = rest
             if pane.startswith('%') and (session_filter is None or sess == session_filter):
                 rows.append((pane, sess, name, command, title, screen,
-                             current_socket, active, proc_agent, remote_done))
+                             current_socket, active, proc_agent, remote_done,
+                             remote_state, remote_native, socket_alive))
     return rows
 
 
@@ -982,17 +1029,28 @@ def remote_states(records, memory=None, target_key=None):
     details = []
     seen = set()
     target_done = False  # any upper-tier window still carrying an unseen ✅ done
-    for pane, sess, name, command, title, screen, socket_id, active, proc_agent, remote_done in records:
+    for rec in records:
+        (pane, sess, name, command, title, screen, socket_id, active,
+         proc_agent, remote_done) = rec[:10]
+        remote_state = rec[10] if len(rec) >= 11 else ''
+        watcher_alive = rec[12] if len(rec) >= 13 else False
         if remote_done == 'on':
             target_done = True
         key = (target_key, socket_id, pane)
         seen.add(key)
         hint_command = command + ((' agentproc:' + proc_agent) if proc_agent else '')
-        state, reason = classify(screen, name + ' ' + title, hint_command)
-        fingerprint = hashlib.blake2s(screen.encode('utf-8', 'replace'), digest_size=12).digest()
-        previous = memory.get(key) if memory is not None else None
-        if not state and previous and active == '0' and previous[1] == fingerprint:
-            state, reason = previous[0], 'unchanged hidden pane (last confirmed state)'
+        # Trust the state a live, compatible remote watcher already published over
+        # re-scraping its screen; fall back to classification for watcher-less or
+        # older tiers. (Empty '' means the remote has no agent there.)
+        if watcher_alive and remote_state in PRIORITY:
+            state, reason = remote_state, 'remote watcher authoritative'
+            fingerprint = hashlib.blake2s(screen.encode('utf-8', 'replace'), digest_size=12).digest()
+        else:
+            state, reason = classify(screen, name + ' ' + title, hint_command)
+            fingerprint = hashlib.blake2s(screen.encode('utf-8', 'replace'), digest_size=12).digest()
+            previous = memory.get(key) if memory is not None else None
+            if not state and previous and active == '0' and previous[1] == fingerprint:
+                state, reason = previous[0], 'unchanged hidden pane (last confirmed state)'
         if memory is not None:
             if state:
                 memory[key] = (state, fingerprint)
@@ -1012,8 +1070,77 @@ def remote_states(records, memory=None, target_key=None):
     return best, counts, details, target_done
 
 
+def _proc_start(pid):
+    """Process start-time (field 22 of /proc/<pid>/stat), as agent-instance
+    identity so pane reuse resets per-pane tracking. Empty when unavailable."""
+    try:
+        data = (Path('/proc') / str(pid) / 'stat').read_text()
+        return data.rsplit(')', 1)[1].split()[19]  # starttime, after "(comm)"
+    except (OSError, IndexError, ValueError):
+        return ''
+
+
+def _screen_stale(state, reason, key, screen, stale_memory, stale_after, now):
+    """Escalate a SCREEN-derived active turn to ⚠️ stale when its own capture has
+    been frozen for `stale_after`s. Per agent-instance (`key`), so one pane can't
+    mask another and a quiet sibling can't poison it. A live turn's spinner/timer
+    animates every scan, so a frozen screen means no real progress. Only applied
+    to screen evidence — never to native-hook or live-remote-watcher state, which
+    carry their own freshness. `key` is None (or stale disabled) → unchanged."""
+    if key is None or stale_memory is None or not stale_after:
+        return state, reason
+    if state not in ('work', 'tool', 'subagents'):
+        stale_memory.pop(key, None)
+        return state, reason
+    h = hashlib.blake2s(screen.encode('utf-8', 'replace'), digest_size=12).digest()
+    prev = stale_memory.get(key)
+    if prev and prev[0] == h:
+        stale_memory[key] = (h, prev[1])
+        if now - prev[1] >= stale_after:
+            return 'stale', 'active but screen frozen ≥ %gs (possibly hung)' % stale_after
+    else:
+        stale_memory[key] = (h, now)
+    return state, reason
+
+
+def probe_due(targets, remote_cache, ri, force=False, lock=None):
+    """Probe every *due* remote target in parallel and fold results into
+    remote_cache (keyed by target). Safe to run on a background thread: a slow or
+    hung host only delays THIS call, never the render loop that reads the cache.
+    `lock` guards the shared cache across threads (None => single-threaded)."""
+    ctx = lock if lock is not None else contextlib.nullcontext()
+    now = time.monotonic()
+    with ctx:
+        due = {k: targets[k] for k in targets
+               if force or k not in remote_cache or now - remote_cache[k][0] >= ri}
+    if due:
+        with ThreadPoolExecutor(max_workers=min(8, len(due))) as pool:
+            futures = {pool.submit(remote_probe, t): k for k, t in due.items()}
+            for future in as_completed(futures):
+                k = futures[future]
+                try:
+                    data, error, sockets = future.result()
+                except Exception as exc:
+                    data, error, sockets = [], f'remote probe error: {exc}', 0
+                t2 = time.monotonic()
+                with ctx:
+                    prev = remote_cache.get(k)
+                    if not error and data is not None:
+                        remote_cache[k] = (t2, data, '', sockets, t2)
+                    elif prev and prev[4] is not None and prev[1] and t2 - prev[4] <= REMOTE_GRACE:
+                        # Transient failure within grace: reuse the last good data.
+                        remote_cache[k] = (t2, prev[1], error, prev[3], prev[4])
+                    else:
+                        remote_cache[k] = (t2, [], error, sockets, prev[4] if prev else None)
+    with ctx:
+        for k in list(remote_cache):
+            if k not in targets:
+                remote_cache.pop(k, None)
+
+
 def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memory=None,
-         remote_interval=None, stale_memory=None, stale_after=None):
+         remote_interval=None, stale_memory=None, stale_after=None,
+         probe=True, targets_out=None):
     panes = list_panes(socket)
     if panes is None:
         return None
@@ -1028,7 +1155,7 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
     pids = pane_process_ids(socket)
     windows = {}
     window_rdone = {}
-    window_content = {}  # per-window agent screens, hashed to detect a frozen turn
+    seen_panes = set()  # pane ids observed this scan, to prune stale_memory
     pane_info = []
     targets = {}
 
@@ -1053,19 +1180,38 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
 
     for pane, window, name, command in panes:
         found = []
+        seen_panes.add(pane)
+        pid = pids.get(pane)
         native = native_state(socket, pane)
+        cap = tmux_call(socket, 'capture-pane', '-p', '-t', pane)
+        if cap.returncode != 0:
+            cap = tmux_call(socket, 'capture-pane', '-a', '-p', '-t', pane)
+        screen = cap.stdout if cap.returncode == 0 else ''
+        agent_cmd = local_agent_descendant(pid)
+        if native and not agent_cmd:
+            # Lifecycle guard: the agent that set this native state has exited,
+            # crashed, or the pane was reused for another program. Clear the stale
+            # option so it can't linger, and fall through to screen evidence.
+            clear_native(socket, pane)
+            native = ''
         if native:
-            found.append((native, 'local Claude Code native hook'))
+            # The native hook is authoritative for lifecycle (and its own
+            # freshness), so it is exempt from the frozen-screen stale check. The
+            # screen may still REFINE an active turn into a finer flavour.
+            refined, src = native, 'local native hook'
+            if native == 'work' and screen:
+                sub, _ = classify(screen, name + ' ' + agent_cmd, command)
+                if sub in ('tool', 'subagents'):
+                    refined, src = sub, 'local native hook + screen'
+            found.append((refined, src))
+        elif cap.returncode != 0:
+            found.append(('', 'tmux capture-pane failed'))
         else:
-            cap = tmux_call(socket, 'capture-pane', '-p', '-t', pane)
-            if cap.returncode != 0:
-                cap = tmux_call(socket, 'capture-pane', '-a', '-p', '-t', pane)
-            if cap.returncode != 0:
-                found.append(('', 'tmux capture-pane failed'))
-            else:
-                agent_cmd = local_agent_descendant(pids.get(pane))
-                found.append(classify(cap.stdout, name + ' ' + agent_cmd, command))
-                window_content.setdefault(window, []).append(cap.stdout)
+            state, reason = classify(screen, name + ' ' + agent_cmd, command)
+            skey = (socket, pane, pid, _proc_start(pid)) if state else None
+            state, reason = _screen_stale(state, reason, skey, screen,
+                                          stale_memory, stale_after, now)
+            found.append((state, reason))
 
         keys = []
         direct = 0
@@ -1086,6 +1232,7 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
                     pids.get(pane), nested_index):
                 nested_count += 1
                 for npane, nwindow, nname, ncmd in nested_panes:
+                    seen_panes.add(npane)
                     # The native Claude state belongs to the actual inner
                     # pane, not the outer tmux pane displaying the client.
                     # It remains available even when the nested window isn't
@@ -1098,40 +1245,29 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
                         if ncap.returncode != 0:
                             ncap = tmux_call(nested_sock, 'capture-pane', '-a', '-p', '-t', npane)
                         if ncap.returncode == 0:
-                            agent_cmd = local_agent_descendant(nested_pids.get(npane))
-                            found.append(classify(ncap.stdout, nname + ' ' + agent_cmd, ncmd))
-                            window_content.setdefault(window, []).append(ncap.stdout)
+                            npid = nested_pids.get(npane)
+                            agent_cmd = local_agent_descendant(npid)
+                            nstate, nreason = classify(ncap.stdout, nname + ' ' + agent_cmd, ncmd)
+                            nkey = (nested_sock, npane, npid, _proc_start(npid)) if nstate else None
+                            nstate, nreason = _screen_stale(nstate, nreason, nkey, ncap.stdout,
+                                                            stale_memory, stale_after, now)
+                            found.append((nstate, nreason))
                     for t in discovered_ssh_targets(nested_pids.get(npane)):
                         keys.append(add_target(t))
         pane_info.append((pane, window, name, command, found,
                           list(dict.fromkeys(keys)), direct, nested_count))
 
-    # Probe distinct remote targets in parallel so a broken host does not
-    # stall other panes. All remote tmux windows are captured independently
-    # of which window the interactive remote client has selected.
-    due = {key: target for key, target in targets.items()
-           if force_remote or key not in remote_cache or now - remote_cache[key][0] >= ri}
-    if due:
-        with ThreadPoolExecutor(max_workers=min(8, len(due))) as pool:
-            futures = {pool.submit(remote_probe, target): key for key, target in due.items()}
-            for future in as_completed(futures):
-                key = futures[future]
-                try:
-                    data, error, sockets = future.result()
-                except Exception as exc:
-                    data, error, sockets = [], f'remote probe error: {exc}', 0
-                prev = remote_cache.get(key)
-                if not error and data is not None:
-                    remote_cache[key] = (now, data, '', sockets, now)
-                elif prev and prev[4] is not None and prev[1] and now - prev[4] <= REMOTE_GRACE:
-                    # Transient failure within grace: reuse the last good data.
-                    remote_cache[key] = (now, prev[1], error, prev[3], prev[4])
-                else:
-                    remote_cache[key] = (now, [], error, sockets,
-                                         prev[4] if prev else None)
-    for key in list(remote_cache):
-        if key not in targets:
-            remote_cache.pop(key, None)
+    # Publish the discovered targets so a background prober can refresh them
+    # off the render path; the daemon passes targets_out=(dict, lock).
+    if targets_out is not None:
+        out_dict, out_lock = targets_out
+        with (out_lock if out_lock is not None else contextlib.nullcontext()):
+            out_dict.clear()
+            out_dict.update(targets)
+    # When probing inline (e.g. `check`), refresh the cache now. The daemon runs
+    # this on a background thread instead, so a broken host can't stall rendering.
+    if probe:
+        probe_due(targets, remote_cache, ri, force=force_remote)
 
     for pane, window, name, command, found, keys, direct, nested_count in pane_info:
         if show:
@@ -1161,17 +1297,20 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
                         print('    Key is passphrase-protected; load it into your agent first: `ssh-add`.')
                     elif 'no accessible tmux server sockets' in error:
                         print('    Check the remote tmux user, TMUX_TMPDIR or custom -S socket.')
+                # Past the grace window with no data: the tier is unreachable.
+                # Surface 🔴 disconnected (not blank, not a stale agent state) so an
+                # unreachable host never misrepresents its agents. 'not probed' is
+                # the pending sentinel (a freshly discovered target the prober
+                # hasn't reached yet) — stay quiet, don't flash a transient 🔴.
+                if error != 'not probed':
+                    found.append(('disconnected', f'remote {target["host"]} unreachable: {error}'))
                 continue
             (rstate, rreason), counts, details, rdone = remote_states(data, remote_memory, key)
             if rstate:
                 found.append((rstate, rreason + (' [stale: last probe failed]' if error else '')))
-            # Feed remote screens into this window's freeze check (a live remote
-            # turn animates; a frozen one is what staleness should catch). Skip
-            # when the probe failed and we're serving cached data, so a dropped
-            # poll doesn't look like a frozen agent.
-            if data and not error:
-                window_content.setdefault(window, []).append(
-                    ''.join(rec[5] for rec in data))
+            # Remote staleness is handled at the remote tier (by its own watcher,
+            # propagated as authoritative state); the base does not re-apply a
+            # frozen-screen check to a remote capture it only samples periodically.
             # Carry the upper tier's unseen ✅ up, but only while it's idle there
             # (an active turn outranks done); the local tab mirrors it.
             if rdone and rstate == 'ready':
@@ -1199,27 +1338,16 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
         if show:
             print(f'  => {pane}: {state or "unknown"} [{reason}]'
                   + (' +remote-done' if pane_rdone else ''))
-    # Finalize each window: escalate a frozen active turn to ⚠️ stale, and attach
-    # the mirrored-✅ flag (only meaningful when the tab's own state is idle).
-    active = ('work', 'tool', 'subagents')
-    result = {}
-    for w, (s, r) in windows.items():
-        if stale_memory is not None and stale_after and s in active:
-            h = hashlib.blake2s(''.join(window_content.get(w, [])).encode('utf-8', 'replace'),
-                                digest_size=12).digest()
-            prev = stale_memory.get(w)
-            if prev and prev[0] == h:
-                stale_memory[w] = (h, prev[1])
-                if now - prev[1] >= stale_after:
-                    s, r = 'stale', 'active but screen frozen ≥ %gs (possibly hung)' % stale_after
-            else:
-                stale_memory[w] = (h, now)
-        result[w] = (s, r, window_rdone.get(w, False) and s == 'ready')
+    # Staleness is now decided per agent-instance during classification (see
+    # _screen_stale), so a window is already 'stale' when its own screen-derived
+    # active pane froze — no window-wide re-hash that could mask or false-flag.
     if stale_memory is not None:
-        for w in list(stale_memory):
-            if w not in windows or windows[w][0] not in active:
-                stale_memory.pop(w, None)
-    return result
+        for sk in list(stale_memory):
+            if sk[1] not in seen_panes:  # pane closed/gone -> drop its freeze timer
+                stale_memory.pop(sk, None)
+    # Attach the mirrored-✅ flag (meaningful only when the tab's own state is idle).
+    return {w: (s, r, window_rdone.get(w, False) and s == 'ready')
+            for w, (s, r) in windows.items()}
 
 
 def remote_interval_for(socket):
@@ -1272,19 +1400,38 @@ def run_watch(socket):
         signal.signal(signal.SIGTERM, shutdown)
         signal.signal(signal.SIGINT, shutdown)
         old = {}
-        remote_cache = {}
-        remote_memory = {}
-        stale_memory = {}    # window -> (content hash, first-seen time) for ⚠️ stale
+        remote_cache = {}    # shared with the prober thread (per-key atomic R/W)
+        rtargets = {}        # targets the main scan discovered, for the prober
+        rlock = threading.Lock()
+        remote_memory = {}   # main-thread only (hidden-pane fingerprint memory)
+        stale_memory = {}    # per agent-instance freeze timers for ⚠️ stale
         demote_pending = {}
         done_seen = set()    # local ✅ you've viewed; retired when you leave the tab
         done_remote = set()  # ✅ mirrored from an upper tier; tracks that tier
         hard_failures = 0
         blink_phase = False
+
+        # Remote SSH probing runs OFF the render path: a slow or hung host only
+        # delays this thread, never local detection, state writes, or flashing.
+        def prober():
+            while live:
+                try:
+                    with rlock:
+                        tg = dict(rtargets)
+                    if tg:
+                        probe_due(tg, remote_cache, remote_interval_for(socket), lock=rlock)
+                except Exception:
+                    pass  # a probe error must never take down monitoring
+                time.sleep(PROBER_TICK)
+        prober_thread = threading.Thread(target=prober, name='aw-prober', daemon=True)
+        prober_thread.start()
+
         try:
             while live:
                 try:
                     windows = scan(socket, remote_cache=remote_cache,
-                                   remote_memory=remote_memory,
+                                   remote_memory=remote_memory, probe=False,
+                                   targets_out=(rtargets, rlock),
                                    remote_interval=remote_interval_for(socket),
                                    stale_memory=stale_memory,
                                    stale_after=stale_after_for(socket))
@@ -1311,8 +1458,8 @@ def run_watch(socket):
                 # or ready→blank on a momentary empty capture). All active/alert
                 # states share one level, so switching among them (generating ↔
                 # tool ↔ subagents ↔ stale ↔ error ↔ wait) is immediate.
-                level = {'': 0, 'ready': 1, 'subagents': 2, 'work': 2, 'tool': 2,
-                         'stale': 2, 'error': 2, 'wait': 2}
+                level = {'': 0, 'ready': 1, 'disconnected': 2, 'subagents': 2,
+                         'work': 2, 'tool': 2, 'stale': 2, 'error': 2, 'wait': 2}
                 # Who you're looking at, and which tabs still carry an unseen
                 # finish, read authoritatively so an external clear (or a stale
                 # flag from a previous daemon) is reconciled each scan.
@@ -1332,11 +1479,14 @@ def run_watch(socket):
                         cnt = cnt + 1 if cand == desired else 1
                         if cnt >= DEMOTE_CONFIRM:
                             set_state(socket, window, desired)
-                            # Finished a task (any active turn → ready): show ✅ done
-                            # whether or not you were watching. (A ✅ that mirrors a
-                            # remote agent is affirmed by the reconciliation below.)
-                            if desired == 'ready' and current in (
-                                    'work', 'tool', 'subagents', 'wait'):
+                            # ✅ done only on a genuine finish: a WORK turn
+                            # (work/tool/subagents) settling to ready. NOT wait→ready
+                            # (a denied or answered prompt), error/stale→ready, nor a
+                            # ready screen tagged interrupted (a cancelled turn).
+                            desired_reason = windows.get(window, ('', ''))[1]
+                            if (desired == 'ready'
+                                    and current in ('work', 'tool', 'subagents')
+                                    and '[interrupted]' not in desired_reason):
                                 set_done(socket, window, True)
                                 done_on.add(window)
                             old[window] = desired
