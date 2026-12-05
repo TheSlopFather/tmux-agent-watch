@@ -113,6 +113,25 @@ def _run_latch_scenario(m, s, win_seq):
     return result.get('done', '?')
 
 
+def test_emoji_map():
+    """Every state renders its intended emoji via WINDOW_FLAG."""
+    m = load()
+    want = {'wait': '✋', 'error': '💥', 'stale': '⚠️', 'tool': '⚙️', 'work': '👨‍💻',
+            'subagents': '⏳', 'disconnected': '🔴', 'ready': '🧑‍🔧'}
+    with Server() as s:
+        s.tmux('new-session', '-d', '-s', 't', '-x', '80', '-y', '24')
+        for state, emoji in want.items():
+            s.tmux('set', '-w', '@agentwatch_state', state)
+            s.tmux('set', '-wu', '@agentwatch_done')
+            got = s.tmux('display-message', '-p', m.WINDOW_FLAG).stdout.strip()
+            eq(got, emoji, f'emoji[{state}]')
+        # done overlay on ready -> ✅
+        s.tmux('set', '-w', '@agentwatch_state', 'ready')
+        s.tmux('set', '-w', '@agentwatch_done', 'on')
+        got = s.tmux('display-message', '-p', m.WINDOW_FLAG).stdout.strip()
+        eq(got, '✅', 'emoji[ready+done]')
+
+
 def test_done_latch():
     """✅ latches on a real finish, not on denied/cancelled/error transitions."""
     scenarios = [
@@ -139,7 +158,7 @@ def main():
         return 0
     print('tmux-agent-watch integration tests')
     for t in (test_native_lifecycle_clear, test_native_not_false_stale,
-              test_done_latch):
+              test_emoji_map, test_done_latch):
         t()
     print(f'\n{_N - len(_FAILS)}/{_N} checks passed'
           + (f'; {len(_FAILS)} FAILED' if _FAILS else ''))

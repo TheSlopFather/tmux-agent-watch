@@ -19,7 +19,7 @@ Fixes (each: failing test → smallest fix → green → small commit):
 4. [ ] Nonblocking remote polling (background prober thread)  ← land last
 5. [x] Native-state lifecycle validation (process identity + TTL)
 6. [x] Completion-transition correctness (no ✅ on denied/cancelled/error)
-7. [ ] 🔴 disconnected state for hard-down tiers
+7. [x] 🔴 disconnected state for hard-down tiers
 
 **Checkpoint 1:** deployable reliability release. STOP, deliver summary, user
 deploys before Phase 2.

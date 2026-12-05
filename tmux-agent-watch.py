@@ -36,7 +36,7 @@ CLAUDE_HOOK_MARKER = '.local/bin/tmux-agent-watch" event '
 MARK_START = '# >>> tmux-agent-watch base-only >>>'
 MARK_END = '# <<< tmux-agent-watch base-only <<<' 
 # Tab emoji, checked in display-priority order: ✋ wait, 💥 error, ⚠️ stale,
-# ⚙️ tool, 👨‍💻 work (generating), ⏳ subagents, ✅ done, 🧑‍🔧 ready. ✅ "done" is an
+# ⚙️ tool, 👨‍💻 work (generating), ⏳ subagents, 🔴 disconnected, ✅ done, 🧑‍🔧 ready. ✅ "done" is an
 # overlay carried by @agentwatch_done (set when the agent finished a turn) on top
 # of the ready state; it shows a steady ✅ until you've viewed the tab and
 # navigated away again (then it reverts to 🧑‍🔧 ready).
@@ -46,8 +46,9 @@ WINDOW_FLAG = ('#{?#{==:#{@agentwatch_state},wait}, ✋,'
                '#{?#{==:#{@agentwatch_state},tool}, ⚙️,'
                '#{?#{==:#{@agentwatch_state},work}, 👨‍💻,'
                '#{?#{==:#{@agentwatch_state},subagents}, ⏳,'
+               '#{?#{==:#{@agentwatch_state},disconnected}, 🔴,'
                '#{?#{==:#{@agentwatch_done},on}, ✅,'
-               '#{?#{==:#{@agentwatch_state},ready}, 🧑‍🔧,}}}}}}}}')
+               '#{?#{==:#{@agentwatch_state},ready}, 🧑‍🔧,}}}}}}}}}')
 # Flashing is reserved for information you must act on NOW: an agent waiting on
 # you (state==wait) or one that errored/crashed (state==error). The busy and ✅
 # done states are informational, so they do NOT flash. Rather than the SGR blink
@@ -94,11 +95,14 @@ LEGACY_AGENTWATCH_KEY = HOME / '.ssh' / 'agentwatch'
 # MOST urgent state of any agent beneath it. The active turn is split into finer
 # states; "stale" (an active turn whose screen has frozen) and "error" are the
 # attention-worthy escalations; "done" is a per-window overlay on ready (latched
-# when a window fell from an active state to ready). Full VISIBLE roll-down:
-#   ✋ wait > 💥 error > ⚠️ stale > ⚙️ tool > 👨‍💻 work > ⏳ subagents > ✅ done > 🧑‍🔧 ready
-#   (needs you)        (something wrong)      (busy: generating / tool / sub-agents)   (idle)
-PRIORITY = {'': 0, 'ready': 1, 'subagents': 2, 'work': 3, 'tool': 4,
-            'stale': 5, 'error': 6, 'wait': 7}
+# when a window fell from an active state to ready). "disconnected" marks a tier
+# whose monitoring connection is down (we can't see its agents — not idle, not a
+# failure of theirs); it outranks idle so a dead tier never looks ready, but sits
+# below any state we can still observe. Full VISIBLE roll-down:
+#   ✋ wait > 💥 error > ⚠️ stale > ⚙️ tool > 👨‍💻 work > ⏳ subagents > 🔴 disconnected > ✅ done > 🧑‍🔧 ready
+#   (needs you)        (something wrong)      (busy)                     (unreachable)      (idle)
+PRIORITY = {'': 0, 'ready': 1, 'disconnected': 2, 'subagents': 3, 'work': 4,
+            'tool': 5, 'stale': 6, 'error': 7, 'wait': 8}
 
 # Read-only remote inventory. The login tmux server is not necessarily the
 # default socket: users commonly run tmux -L or -S. Search own UID's tmux
@@ -1266,6 +1270,11 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
                         print('    Key is passphrase-protected; load it into your agent first: `ssh-add`.')
                     elif 'no accessible tmux server sockets' in error:
                         print('    Check the remote tmux user, TMUX_TMPDIR or custom -S socket.')
+                # Past the grace window with no data: the tier is unreachable.
+                # Surface 🔴 disconnected (not blank, not a stale agent state) so an
+                # unreachable host never misrepresents its agents. Recovers on the
+                # next successful probe.
+                found.append(('disconnected', f'remote {target["host"]} unreachable: {error}'))
                 continue
             (rstate, rreason), counts, details, rdone = remote_states(data, remote_memory, key)
             if rstate:
@@ -1401,8 +1410,8 @@ def run_watch(socket):
                 # or ready→blank on a momentary empty capture). All active/alert
                 # states share one level, so switching among them (generating ↔
                 # tool ↔ subagents ↔ stale ↔ error ↔ wait) is immediate.
-                level = {'': 0, 'ready': 1, 'subagents': 2, 'work': 2, 'tool': 2,
-                         'stale': 2, 'error': 2, 'wait': 2}
+                level = {'': 0, 'ready': 1, 'disconnected': 2, 'subagents': 2,
+                         'work': 2, 'tool': 2, 'stale': 2, 'error': 2, 'wait': 2}
                 # Who you're looking at, and which tabs still carry an unseen
                 # finish, read authoritatively so an external clear (or a stale
                 # flag from a previous daemon) is reconciled each scan.

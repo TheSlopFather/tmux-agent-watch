@@ -267,7 +267,8 @@ def test_priority_order():
     m = load()
     P = m.PRIORITY
     # The documented visible roll-down ordering must hold.
-    order = ['', 'ready', 'subagents', 'work', 'tool', 'stale', 'error', 'wait']
+    order = ['', 'ready', 'disconnected', 'subagents', 'work', 'tool', 'stale',
+             'error', 'wait']
     for lo, hi in zip(order, order[1:]):
         check(P[lo] < P[hi], f'priority {lo} < {hi}', f'({P.get(lo)} vs {P.get(hi)})')
 
