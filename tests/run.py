@@ -184,6 +184,45 @@ def test_parse_remote_records():
         eq(rows[0][9], '', 'parse(old): remote_done defaults empty')
 
 
+def _rec(pane, screen, agent='claude', done='', state='', native='', alive=False,
+         sess='q', name='claude', cmd='node', title='', active='1'):
+    # 13-tuple matching parse_remote_records output.
+    return (pane, sess, name, cmd, title, screen, 'default', active, agent,
+            done, state, native, alive)
+
+
+def test_remote_states_authoritative():
+    m = load()
+    # Live watcher publishes state=tool; screen would classify as plain work.
+    recs = [_rec('%1', F['claude_generating'], state='tool', alive=True)]
+    best, _counts, _details, _done = m.remote_states(recs)
+    eq(best[0], 'tool', 'remote_states: trusts live watcher state (tool over screen)')
+
+    # Same screen, but no live watcher -> fall back to screen classification.
+    recs = [_rec('%1', F['claude_generating'], state='tool', alive=False)]
+    best, _c, _d, _done = m.remote_states(recs)
+    eq(best[0], 'work', 'remote_states: watcher-less tier falls back to screen')
+
+    # Live watcher reporting empty = authoritatively no agent (not "unavailable").
+    recs = [_rec('%1', F['claude_generating'], state='', alive=True)]
+    best, _c, _d, _done = m.remote_states(recs)
+    eq(best[0], '', 'remote_states: live watcher empty state => no agent')
+
+
+def test_parse_liveness_and_state():
+    m = load()
+    SEP = '\x1e'
+    rec = (SEP + 'AWBEGIN\n' + SEP + 'AWSOCK\tdefault\t1\n'
+           + SEP + 'AWP\t%1\tq\tclaude\tnode\t\t1\tclaude\ton\ttool\twork\n'
+           + 'screen\n' + SEP + 'AWE\n' + SEP + 'AWEND\n')
+    rows = m.parse_remote_records(rec)
+    if check(len(rows) == 1, 'parse: AWSOCK+state row', f'(got {len(rows)})') or rows:
+        r = rows[0]
+        eq(r[10], 'tool', 'parse: remote_state')
+        eq(r[11], 'work', 'parse: remote_native')
+        eq(r[12], True, 'parse: watcher_alive flag')
+
+
 def test_priority_order():
     m = load()
     P = m.PRIORITY
@@ -195,7 +234,8 @@ def test_priority_order():
 
 def main():
     print('tmux-agent-watch unit tests')
-    for t in (test_classify, test_parse_remote_records, test_priority_order):
+    for t in (test_classify, test_parse_remote_records, test_priority_order,
+              test_remote_states_authoritative, test_parse_liveness_and_state):
         t()
     print(f'\n{_N - len(_FAILS)}/{_N} checks passed'
           + (f'; {len(_FAILS)} FAILED' if _FAILS else ''))

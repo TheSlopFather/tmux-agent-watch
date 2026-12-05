@@ -146,16 +146,29 @@ agent_under_root() {
     }
   }'
 }
+# Is a watcher daemon publishing authoritative @agentwatch_state for this socket?
+# The base trusts the remote's state only when so (a freshness guard); otherwise
+# it re-classifies the captured screen, as older/watcher-less tiers require.
+watcher_alive() {
+  s="$1"
+  command -v ps >/dev/null 2>&1 || { printf 0; return; }
+  case "$s" in default) pat='tmux-agent-watch _watch' ;; *) pat="tmux-agent-watch _watch $s" ;; esac
+  if ps -eo args= 2>/dev/null | grep -F "$pat" | grep -qv 'grep'; then printf 1; else printf 0; fi
+}
 # Always enumerate *all* windows, never rely on selected/active client.
 emit_panes() {
   sock="$1"
+  fields='#{pane_id}@@AWF@@#{session_name}@@AWF@@#{window_name}@@AWF@@#{pane_current_command}@@AWF@@#{pane_title}@@AWF@@#{window_active}@@AWF@@#{pane_pid}@@AWF@@#{@agentwatch_done}@@AWF@@#{@agentwatch_state}@@AWF@@#{@agentwatch_native_state}'
   if [ "$sock" = default ]; then
-    inventory="$("$TMUX_BIN" list-panes -a -F '#{pane_id}@@AWF@@#{session_name}@@AWF@@#{window_name}@@AWF@@#{pane_current_command}@@AWF@@#{pane_title}@@AWF@@#{window_active}@@AWF@@#{pane_pid}@@AWF@@#{@agentwatch_done}' 2>/dev/null)" || return 1
+    inventory="$("$TMUX_BIN" list-panes -a -F "$fields" 2>/dev/null)" || return 1
   else
-    inventory="$("$TMUX_BIN" -S "$sock" list-panes -a -F '#{pane_id}@@AWF@@#{session_name}@@AWF@@#{window_name}@@AWF@@#{pane_current_command}@@AWF@@#{pane_title}@@AWF@@#{window_active}@@AWF@@#{pane_pid}@@AWF@@#{@agentwatch_done}' 2>/dev/null)" || return 1
+    inventory="$("$TMUX_BIN" -S "$sock" list-panes -a -F "$fields" 2>/dev/null)" || return 1
   fi
   [ -n "$inventory" ] || return 1
-  printf '\036AWSOCK\t%s\n' "$sock"
+  # Report whether a watcher daemon for this socket is live, so the base can
+  # trust the published @agentwatch_state (authoritative) instead of re-scraping
+  # screens — but only from a healthy, compatible tier.
+  printf '\036AWSOCK\t%s\t%s\n' "$sock" "$(watcher_alive "$sock")"
   # Split on a PRINTABLE sentinel, never a raw control byte: tmux < 3.6
   # (e.g. 3.5a) octal-escapes non-printable bytes in -F output (\034),
   # which breaks IFS field splitting on the remote host.
@@ -168,10 +181,12 @@ emit_panes() {
     title=${rest%%@@AWF@@*};  rest=${rest#*@@AWF@@}
     active=${rest%%@@AWF@@*}; rest=${rest#*@@AWF@@}
     pid=${rest%%@@AWF@@*};    rest=${rest#*@@AWF@@}
-    done=$rest
+    done=${rest%%@@AWF@@*};   rest=${rest#*@@AWF@@}
+    state=${rest%%@@AWF@@*};  rest=${rest#*@@AWF@@}
+    native=$rest
     case "$pane" in %*) ;; *) continue ;; esac
     agent="$(agent_under_root "$pid" | head -n 1)"
-    printf '\036AWP\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pane" "$sess" "$name" "$cmd" "$title" "$active" "$agent" "$done"
+    printf '\036AWP\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pane" "$sess" "$name" "$cmd" "$title" "$active" "$agent" "$done" "$state" "$native"
     if [ "$sock" = default ]; then
       "$TMUX_BIN" capture-pane -p -J -t "$pane" 2>/dev/null ||
         "$TMUX_BIN" capture-pane -p -t "$pane" 2>/dev/null ||
@@ -840,10 +855,13 @@ def parse_remote_records(output, session_filter=None):
         return []
     rows = []
     current_socket = 'unknown'
+    socket_alive = False  # is a watcher publishing authoritative state for it?
     segments = output.split('\x1e')
     for index, segment in enumerate(segments):
         if segment.startswith('AWSOCK\t'):
-            current_socket = segment.split('\n', 1)[0][7:]
+            parts = segment.split('\n', 1)[0][7:].split('\t')
+            current_socket = parts[0]
+            socket_alive = len(parts) >= 2 and parts[1] == '1'
         elif segment.startswith('AWP\t'):
             head, sep, rest = segment.partition('\n')
             cells = head[4:].split('\t')
@@ -853,10 +871,13 @@ def parse_remote_records(output, session_filter=None):
             active = cells[5] if len(cells) >= 6 else '1'
             proc_agent = cells[6] if len(cells) >= 7 else ''
             remote_done = cells[7] if len(cells) >= 8 else ''
+            remote_state = cells[8] if len(cells) >= 9 else ''
+            remote_native = cells[9] if len(cells) >= 10 else ''
             screen = rest
             if pane.startswith('%') and (session_filter is None or sess == session_filter):
                 rows.append((pane, sess, name, command, title, screen,
-                             current_socket, active, proc_agent, remote_done))
+                             current_socket, active, proc_agent, remote_done,
+                             remote_state, remote_native, socket_alive))
     return rows
 
 
@@ -982,17 +1003,28 @@ def remote_states(records, memory=None, target_key=None):
     details = []
     seen = set()
     target_done = False  # any upper-tier window still carrying an unseen ✅ done
-    for pane, sess, name, command, title, screen, socket_id, active, proc_agent, remote_done in records:
+    for rec in records:
+        (pane, sess, name, command, title, screen, socket_id, active,
+         proc_agent, remote_done) = rec[:10]
+        remote_state = rec[10] if len(rec) >= 11 else ''
+        watcher_alive = rec[12] if len(rec) >= 13 else False
         if remote_done == 'on':
             target_done = True
         key = (target_key, socket_id, pane)
         seen.add(key)
         hint_command = command + ((' agentproc:' + proc_agent) if proc_agent else '')
-        state, reason = classify(screen, name + ' ' + title, hint_command)
-        fingerprint = hashlib.blake2s(screen.encode('utf-8', 'replace'), digest_size=12).digest()
-        previous = memory.get(key) if memory is not None else None
-        if not state and previous and active == '0' and previous[1] == fingerprint:
-            state, reason = previous[0], 'unchanged hidden pane (last confirmed state)'
+        # Trust the state a live, compatible remote watcher already published over
+        # re-scraping its screen; fall back to classification for watcher-less or
+        # older tiers. (Empty '' means the remote has no agent there.)
+        if watcher_alive and remote_state in PRIORITY:
+            state, reason = remote_state, 'remote watcher authoritative'
+            fingerprint = hashlib.blake2s(screen.encode('utf-8', 'replace'), digest_size=12).digest()
+        else:
+            state, reason = classify(screen, name + ' ' + title, hint_command)
+            fingerprint = hashlib.blake2s(screen.encode('utf-8', 'replace'), digest_size=12).digest()
+            previous = memory.get(key) if memory is not None else None
+            if not state and previous and active == '0' and previous[1] == fingerprint:
+                state, reason = previous[0], 'unchanged hidden pane (last confirmed state)'
         if memory is not None:
             if state:
                 memory[key] = (state, fingerprint)
