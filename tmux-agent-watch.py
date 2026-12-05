@@ -1407,6 +1407,7 @@ def run_watch(socket):
         stale_memory = {}    # per agent-instance freeze timers for ⚠️ stale
         demote_pending = {}
         done_seen = set()    # local ✅ you've viewed; retired when you leave the tab
+        done_fset = set()    # local ✅ that finished WHILE focused (linger; clear on leave)
         done_remote = set()  # ✅ mirrored from an upper tier; tracks that tier
         hard_failures = 0
         blink_phase = False
@@ -1489,6 +1490,12 @@ def run_watch(socket):
                                     and '[interrupted]' not in desired_reason):
                                 set_done(socket, window, True)
                                 done_on.add(window)
+                                # Remember if it finished while you were focused on
+                                # it: then ✅ lingers while you look and clears on
+                                # leave. If it finished unseen, viewing it once
+                                # clears it (no leave needed).
+                                (done_fset.add if window in active_now
+                                 else done_fset.discard)(window)
                             old[window] = desired
                             demote_pending.pop(window, None)
                         else:
@@ -1499,10 +1506,9 @@ def run_watch(socket):
                         demote_pending.pop(window, None)
                 # ✅ done lifecycle. Off ready (new work/wait) → clear. A ✅ that
                 # mirrors an UPPER tier (a remote agent) tracks that tier: it stays
-                # ✅ even if you navigate away from this lower tab, until the upper
-                # tier clears its own ✅ (you viewed the agent's window up there) or
-                # the agent takes new work. A LOCAL ✅ uses view-then-leave instead:
-                # retired once you've viewed this tab and left it again.
+                # ✅ even if you glance at this lower tab, until the upper tier
+                # clears its own ✅ — which now happens the moment you actually VIEW
+                # the agent's window up there — or the agent takes new work.
                 for window in set(old) | done_on | set(windows):
                     state = old.get(window, '')
                     if state != 'ready':
@@ -1510,6 +1516,7 @@ def run_watch(socket):
                             set_done(socket, window, False)
                             done_on.discard(window)
                         done_seen.discard(window)
+                        done_fset.discard(window)
                         done_remote.discard(window)
                     elif remote_done_map.get(window, False):
                         if window not in done_on:
@@ -1530,11 +1537,19 @@ def run_watch(socket):
                         set_done(socket, window, False)
                         done_on.discard(window)
                     elif window in active_now:
-                        done_seen.add(window)
+                        # Viewing it. If it finished unseen, that view acknowledges
+                        # it → clear now (no navigate-away needed). If it finished
+                        # while focused, let ✅ linger and clear when you leave.
+                        if window in done_fset:
+                            done_seen.add(window)
+                        else:
+                            set_done(socket, window, False)
+                            done_on.discard(window)
                     elif window in done_seen:
                         set_done(socket, window, False)
                         done_on.discard(window)
                 done_seen &= done_on
+                done_fset &= done_on
                 done_remote &= done_on
                 # Flash only what you must act on NOW: an agent waiting on you
                 # (✋ wait) or one that errored (💥). Toggle the reverse-video phase

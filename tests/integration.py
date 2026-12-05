@@ -117,6 +117,61 @@ def _run_latch_scenario(m, s, win_seq):
     return result.get('done', '?')
 
 
+def test_done_clear_on_view():
+    """A tab that finished UNSEEN clears the moment you view it (no leave needed);
+    one that finished while focused lingers and clears on leave."""
+    import threading
+    import signal
+    for scenario in ('unseen', 'focused'):
+        m = load()
+        with Server() as s:
+            s.tmux('new-session', '-d', '-s', 't', '-n', 'w', '-x', '80', '-y', '24')
+            s.tmux('new-window', '-d', '-n', 'other', 'exec sleep 600')
+            wl = dict(l.split() for l in s.tmux('list-windows', '-t', 't',
+                      '-F', '#{window_name} #{window_id}').stdout.strip().splitlines())
+            W, O = wl['w'], wl['other']
+            # Focus depends on scenario at the moment of finishing.
+            s.tmux('select-window', '-t', (W if scenario == 'focused' else O))
+            st = {'win': {W: ('', 'r', False)}}
+            m.scan = lambda socket, **kw: st['win']
+            seen = {}
+
+            def driver():
+                st['win'] = {W: ('work', 'r', False)}
+                time.sleep(5)
+                st['win'] = {W: ('ready', 'r', False)}   # finishes
+                time.sleep(5)
+                seen['after_finish'] = s.tmux('show-option', '-w', '-t', W, '-qv',
+                                              '@agentwatch_done').stdout.strip()
+                if scenario == 'unseen':
+                    s.tmux('select-window', '-t', W)       # VIEW it (no leave)
+                    time.sleep(5)
+                    seen['after_view'] = s.tmux('show-option', '-w', '-t', W, '-qv',
+                                                '@agentwatch_done').stdout.strip()
+                else:  # focused at finish: still focused -> lingers; then leave
+                    time.sleep(3)
+                    seen['while_focused'] = s.tmux('show-option', '-w', '-t', W, '-qv',
+                                                   '@agentwatch_done').stdout.strip()
+                    s.tmux('select-window', '-t', O)       # leave
+                    time.sleep(5)
+                    seen['after_leave'] = s.tmux('show-option', '-w', '-t', W, '-qv',
+                                                 '@agentwatch_done').stdout.strip()
+                s.tmux('kill-server')
+                os.kill(os.getpid(), signal.SIGINT)
+
+            threading.Thread(target=driver, daemon=True).start()
+            try:
+                m.run_watch(s.sock)
+            except KeyboardInterrupt:
+                pass
+            if scenario == 'unseen':
+                eq(seen.get('after_finish'), 'on', 'clear-on-view: ✅ set when finished unseen')
+                eq(seen.get('after_view'), '', 'clear-on-view: viewing clears it (no leave)')
+            else:
+                eq(seen.get('while_focused'), 'on', 'finished-focused: ✅ lingers while viewing')
+                eq(seen.get('after_leave'), '', 'finished-focused: clears on leave')
+
+
 def test_emoji_map():
     """Every state renders its intended emoji via WINDOW_FLAG."""
     m = load()
@@ -216,7 +271,7 @@ def main():
         return 0
     print('tmux-agent-watch integration tests')
     for t in (test_native_lifecycle_clear, test_native_not_false_stale,
-              test_emoji_map, test_done_latch,
+              test_emoji_map, test_done_latch, test_done_clear_on_view,
               test_nonblocking_flash_while_probe_hangs):
         t()
     print(f'\n{_N - len(_FAILS)}/{_N} checks passed'
