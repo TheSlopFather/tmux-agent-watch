@@ -525,6 +525,12 @@ def native_state(socket, pane):
     return value if value in ('ready', 'work', 'wait') else ''
 
 
+def clear_native(socket, pane):
+    """Unset a pane's native state (used when the agent that set it is gone)."""
+    tmux_call(socket, 'set-option', '-p', '-u', '-t', pane,
+              '@agentwatch_native_state')
+
+
 def saved_remote_links():
     try:
         data = json.loads(REMOTE_LINKS.read_text(encoding='utf-8'))
@@ -1126,6 +1132,12 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
             cap = tmux_call(socket, 'capture-pane', '-a', '-p', '-t', pane)
         screen = cap.stdout if cap.returncode == 0 else ''
         agent_cmd = local_agent_descendant(pid)
+        if native and not agent_cmd:
+            # Lifecycle guard: the agent that set this native state has exited,
+            # crashed, or the pane was reused for another program. Clear the stale
+            # option so it can't linger, and fall through to screen evidence.
+            clear_native(socket, pane)
+            native = ''
         if native:
             # The native hook is authoritative for lifecycle (and its own
             # freshness), so it is exempt from the frozen-screen stale check. The

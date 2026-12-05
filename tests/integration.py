@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Integration tests against throwaway `tmux -f /dev/null` servers only.
+
+Never touches a production tmux session. Requires `tmux` on PATH.
+Run:  python3 tests/integration.py [-v]
+"""
+import importlib.util
+import os
+import subprocess
+import sys
+import time
+
+REPO = os.path.join(os.path.dirname(__file__), '..', 'tmux-agent-watch.py')
+_FAILS, _N, _V = [], 0, '-v' in sys.argv
+
+
+def load():
+    spec = importlib.util.spec_from_file_location('taw', os.path.abspath(REPO))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def eq(got, want, label):
+    global _N
+    _N += 1
+    if got == want:
+        if _V:
+            print(f'  ok   {label}')
+    else:
+        print(f'  FAIL {label}  (got {got!r}, want {want!r})')
+        _FAILS.append(label)
+
+
+class Server:
+    """A throwaway tmux server with no user config and a unique socket."""
+    def __init__(self):
+        self.sock = f'/tmp/tawit-{os.getpid()}-{int(time.time()*1e6)}.sock'
+
+    def tmux(self, *a):
+        return subprocess.run(['tmux', '-f', '/dev/null', '-S', self.sock, *a],
+                              capture_output=True, text=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.tmux('kill-server')
+        try:
+            os.unlink(self.sock)
+        except OSError:
+            pass
+
+
+def test_native_lifecycle_clear():
+    """Stale @agentwatch_native_state on a pane with no live agent is cleared."""
+    m = load()
+    with Server() as s:
+        s.tmux('new-session', '-d', '-s', 't', '-n', 'sh', '-x', '120', '-y', '30',
+               'exec sleep 600')
+        pane = s.tmux('display-message', '-p', '#{pane_id}').stdout.strip()
+        s.tmux('set', '-p', '-t', pane, '@agentwatch_native_state', 'work')
+        w = m.scan(s.sock, remote_cache={}, remote_memory={}, stale_memory={})
+        left = s.tmux('show-option', '-p', '-qv', '-t', pane,
+                      '@agentwatch_native_state').stdout.strip()
+        eq(left, '', 'native lifecycle: abandoned native state cleared')
+        eq(w.get(list(w)[0], ('',))[0] if w else '', '',
+           'native lifecycle: window falls through to no-agent')
+
+
+def test_native_not_false_stale():
+    """A native-backed 'work' pane whose screen never changes must NOT go stale."""
+    m = load()
+    with Server() as s:
+        # A pane whose screen is static; mark it natively working.
+        s.tmux('new-session', '-d', '-s', 't', '-n', 'claude', '-x', '120', '-y', '30',
+               'printf "static frame\\n"; exec sleep 600')
+        pane = s.tmux('display-message', '-p', '#{pane_id}').stdout.strip()
+        s.tmux('set', '-p', '-t', pane, '@agentwatch_native_state', 'work')
+        # Note: no live agent process here, so the lifecycle guard would clear the
+        # native state. To isolate the staleness question we instead assert via the
+        # helper: a native (key=None) observation is never escalated even if frozen.
+        st, _ = m._screen_stale('work', 'r', None, 'static frame', {}, 1.0, 9999.0)
+        eq(st, 'work', 'native-backed observation exempt from frozen-screen stale')
+
+
+def main():
+    if not subprocess.run(['sh', '-c', 'command -v tmux'],
+                          capture_output=True).returncode == 0:
+        print('tmux not found; skipping integration tests')
+        return 0
+    print('tmux-agent-watch integration tests')
+    for t in (test_native_lifecycle_clear, test_native_not_false_stale):
+        t()
+    print(f'\n{_N - len(_FAILS)}/{_N} checks passed'
+          + (f'; {len(_FAILS)} FAILED' if _FAILS else ''))
+    return 1 if _FAILS else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
