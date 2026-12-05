@@ -318,6 +318,13 @@ ERROR = re.compile(r'(?im)^\s*(?:⎿\s*|[●•]\s*|✗\s*|✘\s*)?'
                    r'fatal(?: error)?:|thread .*panicked|segmentation fault|'
                    r'traceback \(most recent call last\)|'
                    r'(?:unhandled|uncaught) (?:exception|error))\b')
+# A turn that was interrupted/cancelled and returned to idle — NOT a completed
+# task. Anchored to explicit result-line markers (not loose prose) so it suppress
+# a false ✅ done without eating real completions. Detecting a *silently*
+# cancelled turn (no marker) is an agent-adapter concern (Phase 3).
+CANCELLED = re.compile(r'(?im)^\s*(?:⎿\s*)?(?:interrupted|cancell?ed|aborted)\b'
+                       r'|\binterrupted\b[^\n]*what should'
+                       r'|request (?:was )?(?:cancell?ed|interrupted)')
 # A turn whose captured screen has not changed for this long is treated as ⚠️
 # stale (possibly hung): a live turn's spinner/timer animates every scan, so a
 # frozen screen means nothing is actually progressing. Tunable per tier with
@@ -480,6 +487,9 @@ def classify(screen, name='', command=''):
     # else plain 👨‍💻 generating. Applied wherever a turn is detected below.
     wsub = ('subagents' if SUBAGENTS.search(focus)
             else 'tool' if TOOL.search(focus) else 'work')
+    # An idle screen reached via an interrupted/cancelled turn is NOT a completed
+    # task; tag the reason so the done-latch won't show ✅ for it.
+    idle_tag = ' [interrupted]' if CANCELLED.search(focus) else ''
     # 💥 error: a crash/failure banner with NO live interrupt affordance (a turn
     # actively working, interruptible, is never an error even if "error" is on
     # screen). Checked before the work branches so it outranks them.
@@ -510,9 +520,9 @@ def classify(screen, name='', command=''):
     # box-drawing/spinner/sigil glyphs) or the original bare form.
     if hermes and (re.search(r'(?im)^\W*ready\b', hermes_status)
                    or re.search(r'(?im)^\s*ready\s*(?:[·|].*)?$', hermes_status)):
-        return 'ready', 'Hermes TUI ready status'
+        return 'ready', 'Hermes TUI ready status' + idle_tag
     if composer and (agent or any('shift+tab to cycle' in l.lower() for l in tail_lines)):
-        return 'ready', 'visible agent input composer'
+        return 'ready', 'visible agent input composer' + idle_tag
     if agent and BUSY.search(recent):
         return wsub, 'visible agent busy indicator'
     return '', 'no current agent state detected'
@@ -1412,11 +1422,14 @@ def run_watch(socket):
                         cnt = cnt + 1 if cand == desired else 1
                         if cnt >= DEMOTE_CONFIRM:
                             set_state(socket, window, desired)
-                            # Finished a task (any active turn → ready): show ✅ done
-                            # whether or not you were watching. (A ✅ that mirrors a
-                            # remote agent is affirmed by the reconciliation below.)
-                            if desired == 'ready' and current in (
-                                    'work', 'tool', 'subagents', 'wait'):
+                            # ✅ done only on a genuine finish: a WORK turn
+                            # (work/tool/subagents) settling to ready. NOT wait→ready
+                            # (a denied or answered prompt), error/stale→ready, nor a
+                            # ready screen tagged interrupted (a cancelled turn).
+                            desired_reason = windows.get(window, ('', ''))[1]
+                            if (desired == 'ready'
+                                    and current in ('work', 'tool', 'subagents')
+                                    and '[interrupted]' not in desired_reason):
                                 set_done(socket, window, True)
                                 done_on.add(window)
                             old[window] = desired

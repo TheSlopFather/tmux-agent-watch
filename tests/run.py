@@ -131,6 +131,13 @@ user@host:~/proj$ ls
 file1  file2  README.md
 user@host:~/proj$ """
 
+# A turn the user interrupted, now back at the composer (NOT a completion).
+F['claude_cancelled'] = """\
+● Running a long thing
+  ⎿  Interrupted · What should Claude do instead?
+❯
+  ⏵⏵ auto mode on (shift+tab to cycle)"""
+
 
 def test_classify():
     m = load()
@@ -150,6 +157,13 @@ def test_classify():
     for key, name, cmd, want in cases:
         state, _reason = m.classify(F[key], name, cmd)
         eq(state, want, f'classify[{key}]')
+    # A cancelled turn classifies ready but is tagged [interrupted] so the
+    # done-latch won't show ✅ for it; a clean finish is not tagged.
+    st, reason = m.classify(F['claude_cancelled'], 'claude', 'claude')
+    eq(st, 'ready', 'classify[cancelled]: ready')
+    check('[interrupted]' in reason, 'classify[cancelled]: tagged interrupted')
+    _st, clean_reason = m.classify(F['claude_ready'], 'claude', 'claude')
+    check('[interrupted]' not in clean_reason, 'classify[ready]: clean, no tag')
 
 
 def test_parse_remote_records():

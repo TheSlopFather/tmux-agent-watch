@@ -84,13 +84,62 @@ def test_native_not_false_stale():
         eq(st, 'work', 'native-backed observation exempt from frozen-screen stale')
 
 
+def _run_latch_scenario(m, s, win_seq):
+    """Drive run_watch with a scripted sequence of window states (monkeypatched
+    scan) in a helper thread; return the final @agentwatch_done for the window."""
+    import threading
+    import signal
+    wl = dict(l.split() for l in s.tmux('list-windows', '-t', 't',
+              '-F', '#{window_name} #{window_id}').stdout.strip().splitlines())
+    W = wl['w']
+    state = {'win': {W: ('', 'r', False)}}
+    m.scan = lambda socket, **kw: state['win']
+    result = {}
+
+    def driver():
+        for st, reason in win_seq:
+            state['win'] = {W: (st, reason, False)}
+            time.sleep(5)  # > DEMOTE_CONFIRM * INTERVAL
+        result['done'] = s.tmux('show-option', '-w', '-t', W, '-qv',
+                                '@agentwatch_done').stdout.strip()
+        s.tmux('kill-server')
+        os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=driver, daemon=True).start()
+    try:
+        m.run_watch(s.sock)
+    except KeyboardInterrupt:
+        pass
+    return result.get('done', '?')
+
+
+def test_done_latch():
+    """✅ latches on a real finish, not on denied/cancelled/error transitions."""
+    scenarios = [
+        ([('work', 'r'), ('ready', 'r')],                 'on',  'work->ready finishes'),
+        ([('wait', 'r'), ('ready', 'r')],                 '',    'wait->ready (denied) no ✅'),
+        ([('work', 'r'), ('ready', 'r [interrupted]')],   '',    'cancelled turn no ✅'),
+        ([('work', 'r'), ('error', 'r'), ('ready', 'r')], '',    'error->ready no ✅'),
+    ]
+    for seq, want, label in scenarios:
+        m = load()  # fresh module per scenario (run_watch holds a flock)
+        with Server() as s:
+            s.tmux('new-session', '-d', '-s', 't', '-n', 'w', '-x', '120', '-y', '30',
+                   'exec sleep 600')
+            s.tmux('new-window', '-d', '-n', 'other', 'exec sleep 600')
+            s.tmux('select-window', '-t', 't:other')  # keep 'w' unfocused
+            got = _run_latch_scenario(m, s, seq)
+        eq(got, want, f'done-latch: {label}')
+
+
 def main():
     if not subprocess.run(['sh', '-c', 'command -v tmux'],
                           capture_output=True).returncode == 0:
         print('tmux not found; skipping integration tests')
         return 0
     print('tmux-agent-watch integration tests')
-    for t in (test_native_lifecycle_clear, test_native_not_false_stale):
+    for t in (test_native_lifecycle_clear, test_native_not_false_stale,
+              test_done_latch):
         t()
     print(f'\n{_N - len(_FAILS)}/{_N} checks passed'
           + (f'; {len(_FAILS)} FAILED' if _FAILS else ''))
