@@ -223,6 +223,32 @@ def test_parse_liveness_and_state():
         eq(r[12], True, 'parse: watcher_alive flag')
 
 
+def test_screen_stale():
+    m = load()
+    sm = {}
+    key = ('sock', '%1', 1234, '999')
+    # First sighting at t=0: active, records baseline, stays active.
+    s, _ = m._screen_stale('work', 'r', key, 'FRAME-A', sm, 60.0, 0.0)
+    eq(s, 'work', 'stale: first active frame stays work')
+    # Same frozen frame at t=70 (> 60s threshold): escalate to stale.
+    s, _ = m._screen_stale('work', 'r', key, 'FRAME-A', sm, 60.0, 70.0)
+    eq(s, 'stale', 'stale: frozen >= threshold escalates')
+    # Frame changes at t=80: progress resumed, back to work (timer reset).
+    s, _ = m._screen_stale('work', 'r', key, 'FRAME-B', sm, 60.0, 80.0)
+    eq(s, 'work', 'stale: changed frame resets to work')
+    # Idle state drops the key (never stale while ready).
+    s, _ = m._screen_stale('ready', 'r', key, 'FRAME-B', sm, 60.0, 200.0)
+    eq(s, 'ready', 'stale: ready unchanged')
+    check(key not in sm, 'stale: idle drops freeze timer')
+    # Disabled (stale_after=0) or no key -> never escalates even if frozen.
+    sm2 = {}
+    m._screen_stale('work', 'r', key, 'X', sm2, 0.0, 0.0)
+    s, _ = m._screen_stale('work', 'r', key, 'X', sm2, 0.0, 9999.0)
+    eq(s, 'work', 'stale: stale_after=0 disables')
+    s, _ = m._screen_stale('work', 'r', None, 'X', {}, 60.0, 9999.0)
+    eq(s, 'work', 'stale: key=None (authoritative) never stale')
+
+
 def test_priority_order():
     m = load()
     P = m.PRIORITY
@@ -235,7 +261,8 @@ def test_priority_order():
 def main():
     print('tmux-agent-watch unit tests')
     for t in (test_classify, test_parse_remote_records, test_priority_order,
-              test_remote_states_authoritative, test_parse_liveness_and_state):
+              test_remote_states_authoritative, test_parse_liveness_and_state,
+              test_screen_stale):
         t()
     print(f'\n{_N - len(_FAILS)}/{_N} checks passed'
           + (f'; {len(_FAILS)} FAILED' if _FAILS else ''))

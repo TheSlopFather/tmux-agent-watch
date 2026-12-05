@@ -14,8 +14,8 @@ independently deployable improvement.
 ## Phase 1 — Immediate reliability  ⏳ in progress
 Fixes (each: failing test → smallest fix → green → small commit):
 1. [x] Authoritative remote state propagation (+ watcher-liveness freshness guard)
-2. [ ] Native + screen complementary; kill false staleness on native panes
-3. [ ] Per-agent (per-pane) progress/freshness tracking
+2. [x] Native + screen complementary; kill false staleness on native panes
+3. [x] Per-agent (per-pane) progress/freshness tracking
 4. [ ] Nonblocking remote polling (background prober thread)  ← land last
 5. [ ] Native-state lifecycle validation (process identity + TTL)
 6. [ ] Completion-transition correctness (no ✅ on denied/cancelled/error)

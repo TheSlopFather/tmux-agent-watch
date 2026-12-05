@@ -1044,6 +1044,39 @@ def remote_states(records, memory=None, target_key=None):
     return best, counts, details, target_done
 
 
+def _proc_start(pid):
+    """Process start-time (field 22 of /proc/<pid>/stat), as agent-instance
+    identity so pane reuse resets per-pane tracking. Empty when unavailable."""
+    try:
+        data = (Path('/proc') / str(pid) / 'stat').read_text()
+        return data.rsplit(')', 1)[1].split()[19]  # starttime, after "(comm)"
+    except (OSError, IndexError, ValueError):
+        return ''
+
+
+def _screen_stale(state, reason, key, screen, stale_memory, stale_after, now):
+    """Escalate a SCREEN-derived active turn to ⚠️ stale when its own capture has
+    been frozen for `stale_after`s. Per agent-instance (`key`), so one pane can't
+    mask another and a quiet sibling can't poison it. A live turn's spinner/timer
+    animates every scan, so a frozen screen means no real progress. Only applied
+    to screen evidence — never to native-hook or live-remote-watcher state, which
+    carry their own freshness. `key` is None (or stale disabled) → unchanged."""
+    if key is None or stale_memory is None or not stale_after:
+        return state, reason
+    if state not in ('work', 'tool', 'subagents'):
+        stale_memory.pop(key, None)
+        return state, reason
+    h = hashlib.blake2s(screen.encode('utf-8', 'replace'), digest_size=12).digest()
+    prev = stale_memory.get(key)
+    if prev and prev[0] == h:
+        stale_memory[key] = (h, prev[1])
+        if now - prev[1] >= stale_after:
+            return 'stale', 'active but screen frozen ≥ %gs (possibly hung)' % stale_after
+    else:
+        stale_memory[key] = (h, now)
+    return state, reason
+
+
 def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memory=None,
          remote_interval=None, stale_memory=None, stale_after=None):
     panes = list_panes(socket)
@@ -1060,7 +1093,7 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
     pids = pane_process_ids(socket)
     windows = {}
     window_rdone = {}
-    window_content = {}  # per-window agent screens, hashed to detect a frozen turn
+    seen_panes = set()  # pane ids observed this scan, to prune stale_memory
     pane_info = []
     targets = {}
 
@@ -1085,19 +1118,32 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
 
     for pane, window, name, command in panes:
         found = []
+        seen_panes.add(pane)
+        pid = pids.get(pane)
         native = native_state(socket, pane)
+        cap = tmux_call(socket, 'capture-pane', '-p', '-t', pane)
+        if cap.returncode != 0:
+            cap = tmux_call(socket, 'capture-pane', '-a', '-p', '-t', pane)
+        screen = cap.stdout if cap.returncode == 0 else ''
+        agent_cmd = local_agent_descendant(pid)
         if native:
-            found.append((native, 'local Claude Code native hook'))
+            # The native hook is authoritative for lifecycle (and its own
+            # freshness), so it is exempt from the frozen-screen stale check. The
+            # screen may still REFINE an active turn into a finer flavour.
+            refined, src = native, 'local native hook'
+            if native == 'work' and screen:
+                sub, _ = classify(screen, name + ' ' + agent_cmd, command)
+                if sub in ('tool', 'subagents'):
+                    refined, src = sub, 'local native hook + screen'
+            found.append((refined, src))
+        elif cap.returncode != 0:
+            found.append(('', 'tmux capture-pane failed'))
         else:
-            cap = tmux_call(socket, 'capture-pane', '-p', '-t', pane)
-            if cap.returncode != 0:
-                cap = tmux_call(socket, 'capture-pane', '-a', '-p', '-t', pane)
-            if cap.returncode != 0:
-                found.append(('', 'tmux capture-pane failed'))
-            else:
-                agent_cmd = local_agent_descendant(pids.get(pane))
-                found.append(classify(cap.stdout, name + ' ' + agent_cmd, command))
-                window_content.setdefault(window, []).append(cap.stdout)
+            state, reason = classify(screen, name + ' ' + agent_cmd, command)
+            skey = (socket, pane, pid, _proc_start(pid)) if state else None
+            state, reason = _screen_stale(state, reason, skey, screen,
+                                          stale_memory, stale_after, now)
+            found.append((state, reason))
 
         keys = []
         direct = 0
@@ -1118,6 +1164,7 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
                     pids.get(pane), nested_index):
                 nested_count += 1
                 for npane, nwindow, nname, ncmd in nested_panes:
+                    seen_panes.add(npane)
                     # The native Claude state belongs to the actual inner
                     # pane, not the outer tmux pane displaying the client.
                     # It remains available even when the nested window isn't
@@ -1130,9 +1177,13 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
                         if ncap.returncode != 0:
                             ncap = tmux_call(nested_sock, 'capture-pane', '-a', '-p', '-t', npane)
                         if ncap.returncode == 0:
-                            agent_cmd = local_agent_descendant(nested_pids.get(npane))
-                            found.append(classify(ncap.stdout, nname + ' ' + agent_cmd, ncmd))
-                            window_content.setdefault(window, []).append(ncap.stdout)
+                            npid = nested_pids.get(npane)
+                            agent_cmd = local_agent_descendant(npid)
+                            nstate, nreason = classify(ncap.stdout, nname + ' ' + agent_cmd, ncmd)
+                            nkey = (nested_sock, npane, npid, _proc_start(npid)) if nstate else None
+                            nstate, nreason = _screen_stale(nstate, nreason, nkey, ncap.stdout,
+                                                            stale_memory, stale_after, now)
+                            found.append((nstate, nreason))
                     for t in discovered_ssh_targets(nested_pids.get(npane)):
                         keys.append(add_target(t))
         pane_info.append((pane, window, name, command, found,
@@ -1197,13 +1248,9 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
             (rstate, rreason), counts, details, rdone = remote_states(data, remote_memory, key)
             if rstate:
                 found.append((rstate, rreason + (' [stale: last probe failed]' if error else '')))
-            # Feed remote screens into this window's freeze check (a live remote
-            # turn animates; a frozen one is what staleness should catch). Skip
-            # when the probe failed and we're serving cached data, so a dropped
-            # poll doesn't look like a frozen agent.
-            if data and not error:
-                window_content.setdefault(window, []).append(
-                    ''.join(rec[5] for rec in data))
+            # Remote staleness is handled at the remote tier (by its own watcher,
+            # propagated as authoritative state); the base does not re-apply a
+            # frozen-screen check to a remote capture it only samples periodically.
             # Carry the upper tier's unseen ✅ up, but only while it's idle there
             # (an active turn outranks done); the local tab mirrors it.
             if rdone and rstate == 'ready':
@@ -1231,27 +1278,16 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
         if show:
             print(f'  => {pane}: {state or "unknown"} [{reason}]'
                   + (' +remote-done' if pane_rdone else ''))
-    # Finalize each window: escalate a frozen active turn to ⚠️ stale, and attach
-    # the mirrored-✅ flag (only meaningful when the tab's own state is idle).
-    active = ('work', 'tool', 'subagents')
-    result = {}
-    for w, (s, r) in windows.items():
-        if stale_memory is not None and stale_after and s in active:
-            h = hashlib.blake2s(''.join(window_content.get(w, [])).encode('utf-8', 'replace'),
-                                digest_size=12).digest()
-            prev = stale_memory.get(w)
-            if prev and prev[0] == h:
-                stale_memory[w] = (h, prev[1])
-                if now - prev[1] >= stale_after:
-                    s, r = 'stale', 'active but screen frozen ≥ %gs (possibly hung)' % stale_after
-            else:
-                stale_memory[w] = (h, now)
-        result[w] = (s, r, window_rdone.get(w, False) and s == 'ready')
+    # Staleness is now decided per agent-instance during classification (see
+    # _screen_stale), so a window is already 'stale' when its own screen-derived
+    # active pane froze — no window-wide re-hash that could mask or false-flag.
     if stale_memory is not None:
-        for w in list(stale_memory):
-            if w not in windows or windows[w][0] not in active:
-                stale_memory.pop(w, None)
-    return result
+        for sk in list(stale_memory):
+            if sk[1] not in seen_panes:  # pane closed/gone -> drop its freeze timer
+                stale_memory.pop(sk, None)
+    # Attach the mirrored-✅ flag (meaningful only when the tab's own state is idle).
+    return {w: (s, r, window_rdone.get(w, False) and s == 'ready')
+            for w, (s, r) in windows.items()}
 
 
 def remote_interval_for(socket):
