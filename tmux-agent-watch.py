@@ -1406,9 +1406,11 @@ def run_watch(socket):
         remote_memory = {}   # main-thread only (hidden-pane fingerprint memory)
         stale_memory = {}    # per agent-instance freeze timers for ⚠️ stale
         demote_pending = {}
-        done_seen = set()    # local ✅ you've viewed; retired when you leave the tab
+        done_seen = set()    # ✅ you've viewed (active); retired when you leave the tab
         done_fset = set()    # local ✅ that finished WHILE focused (linger; clear on leave)
         done_remote = set()  # ✅ mirrored from an upper tier; tracks that tier
+        done_ack = set()     # mirrors you've acked here (viewed+left this lower tab);
+                             # stay suppressed until the upper tier clears or new work
         hard_failures = 0
         blink_phase = False
 
@@ -1505,11 +1507,13 @@ def run_watch(socket):
                         old[window] = desired
                         demote_pending.pop(window, None)
                 # ✅ done lifecycle. Off ready (new work/wait) → clear. A ✅ that
-                # mirrors an UPPER tier (a remote agent) tracks that tier: it stays
-                # ✅ even if you glance at this lower tab, until the upper tier
-                # clears its own ✅ — which now happens the moment you actually VIEW
-                # the agent's window up there — or the agent takes new work.
-                for window in set(old) | done_on | set(windows):
+                # mirrors an UPPER tier (a remote agent) tracks that tier, but you
+                # acknowledge it from HERE: viewing this lower tab (which shows the
+                # nested agent) and then leaving it clears the ✅ — no need to switch
+                # windows inside the nested tmux. It then stays cleared until the
+                # upper tier clears its own ✅ or the agent takes new work.
+                present = set(old) | set(windows)
+                for window in present | done_on:
                     state = old.get(window, '')
                     if state != 'ready':
                         if window in done_on:
@@ -1518,28 +1522,42 @@ def run_watch(socket):
                         done_seen.discard(window)
                         done_fset.discard(window)
                         done_remote.discard(window)
+                        done_ack.discard(window)
                     elif remote_done_map.get(window, False):
-                        if window not in done_on:
+                        done_remote.add(window)
+                        done_fset.discard(window)
+                        if window in done_ack:
+                            # already acked at this lower tier → keep suppressed
+                            if window in done_on:
+                                set_done(socket, window, False)
+                                done_on.discard(window)
+                        elif window not in done_on:
                             set_done(socket, window, True)
                             done_on.add(window)
-                        done_remote.add(window)
-                        done_seen.discard(window)
                     elif window in done_remote:
-                        # The upper tier cleared its ✅ → clear this mirror too.
+                        # The upper tier cleared its ✅ → clear the mirror, reset ack.
                         if window in done_on:
                             set_done(socket, window, False)
                             done_on.discard(window)
                         done_remote.discard(window)
+                        done_ack.discard(window)
                 for window in list(done_on):
                     if window in done_remote:
-                        continue  # mirrored from an upper tier; handled above
+                        # MIRROR: lower-tier view-then-leave acknowledges it.
+                        if window in active_now:
+                            done_seen.add(window)
+                        elif window in done_seen:
+                            set_done(socket, window, False)
+                            done_on.discard(window)
+                            done_seen.discard(window)
+                            done_ack.add(window)
+                        continue
+                    # LOCAL (same tier): finished unseen → clear the moment you view
+                    # it; finished while focused → linger, clear when you leave.
                     if old.get(window, '') != 'ready':
                         set_done(socket, window, False)
                         done_on.discard(window)
                     elif window in active_now:
-                        # Viewing it. If it finished unseen, that view acknowledges
-                        # it → clear now (no navigate-away needed). If it finished
-                        # while focused, let ✅ linger and clear when you leave.
                         if window in done_fset:
                             done_seen.add(window)
                         else:
@@ -1550,7 +1568,8 @@ def run_watch(socket):
                         done_on.discard(window)
                 done_seen &= done_on
                 done_fset &= done_on
-                done_remote &= done_on
+                done_remote &= present
+                done_ack &= present
                 # Flash only what you must act on NOW: an agent waiting on you
                 # (✋ wait) or one that errored (💥). Toggle the reverse-video phase
                 # every BLINK_PERIOD across the inter-scan gap. The busy states and

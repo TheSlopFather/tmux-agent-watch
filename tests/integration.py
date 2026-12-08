@@ -172,6 +172,49 @@ def test_done_clear_on_view():
                 eq(seen.get('after_leave'), '', 'finished-focused: clears on leave')
 
 
+def test_mirror_lower_tier_ack():
+    """A cross-tier mirror ✅ is acknowledged from the LOWER tier: view the tab +
+    leave clears it (no nested-window switching), it stays cleared while the upper
+    tier is still done, and a fresh finish re-shows it."""
+    import threading
+    import signal
+    m = load()
+    with Server() as s:
+        s.tmux('new-session', '-d', '-s', 't', '-n', 'w', '-x', '80', '-y', '24')
+        s.tmux('new-window', '-d', '-n', 'other', 'exec sleep 600')
+        wl = dict(l.split() for l in s.tmux('list-windows', '-t', 't',
+                  '-F', '#{window_name} #{window_id}').stdout.strip().splitlines())
+        W, O = wl['w'], wl['other']
+        s.tmux('select-window', '-t', O)
+        # remote_done flag (3rd tuple element) is the "upper tier has ✅" signal.
+        st = {'remote': True}
+        m.scan = lambda socket, **kw: {W: ('ready', 'r', st['remote'])}
+        got = {}
+
+        def dn():
+            return s.tmux('show-option', '-w', '-t', W, '-qv', '@agentwatch_done').stdout.strip()
+
+        def driver():
+            time.sleep(4); got['mirrored'] = dn()                 # unfocused -> ✅ on
+            s.tmux('select-window', '-t', W); time.sleep(4); got['viewing'] = dn()   # seen, still on
+            s.tmux('select-window', '-t', O); time.sleep(4); got['after_leave'] = dn()  # acked -> off
+            time.sleep(4); got['stays_cleared'] = dn()            # still off though upper still done
+            st['remote'] = False; time.sleep(4); got['upper_cleared'] = dn()  # off; ack reset
+            st['remote'] = True; time.sleep(4); got['new_finish'] = dn()      # re-mirrored -> on
+            s.tmux('kill-server'); os.kill(os.getpid(), signal.SIGINT)
+
+        threading.Thread(target=driver, daemon=True).start()
+        try:
+            m.run_watch(s.sock)
+        except KeyboardInterrupt:
+            pass
+        eq(got.get('mirrored'), 'on', 'mirror: ✅ shown while upper done + unseen here')
+        eq(got.get('viewing'), 'on', 'mirror: still ✅ while viewing (pre-leave)')
+        eq(got.get('after_leave'), '', 'mirror: view+leave at lower tier clears it')
+        eq(got.get('stays_cleared'), '', 'mirror: stays cleared while upper still done')
+        eq(got.get('new_finish'), 'on', 'mirror: a fresh upper finish re-shows ✅')
+
+
 def test_emoji_map():
     """Every state renders its intended emoji via WINDOW_FLAG."""
     m = load()
@@ -272,6 +315,7 @@ def main():
     print('tmux-agent-watch integration tests')
     for t in (test_native_lifecycle_clear, test_native_not_false_stale,
               test_emoji_map, test_done_latch, test_done_clear_on_view,
+              test_mirror_lower_tier_ack,
               test_nonblocking_flash_while_probe_hangs):
         t()
     print(f'\n{_N - len(_FAILS)}/{_N} checks passed'
