@@ -1653,10 +1653,37 @@ def stop_watch(socket):
         set_state(socket, window, '')
 
 
+def goal_keeps_going():
+    """True when a Stop hook (e.g. an active Claude `/goal`) is keeping the
+    session running — Claude Code sets `stop_hook_active` in the Stop hook's
+    JSON payload once a stop has been blocked and the turn continued. Reads the
+    hook payload piped on stdin; harmless (returns False) for non-Stop hooks,
+    which don't carry the field, and when invoked interactively."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return False
+        raw = sys.stdin.read()
+    except (OSError, ValueError):
+        return False
+    if not raw or not raw.strip():
+        return False
+    try:
+        return bool(json.loads(raw).get('stop_hook_active'))
+    except (ValueError, TypeError):
+        return False
+
+
 def emit_event(state):
     """Called by locally-running Claude hooks, even with sanitized TMUX env."""
     if state not in ('ready', 'work', 'wait', 'clear'):
         return 0
+    # Under an active `/goal`, Claude keeps looping: the goal's own Stop hook
+    # blocks the stop and the turn resumes. The agent isn't done, so don't
+    # report 'ready' (which would latch a misleading ✅ done) — report 'work',
+    # because that's what it's actually doing. When the goal is cleared/met the
+    # real Stop arrives without stop_hook_active and 'ready' flows normally.
+    if state == 'ready' and goal_keeps_going():
+        state = 'work'
     sock, pane = find_hook_pane()
     if not pane:
         return 0
