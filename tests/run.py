@@ -273,11 +273,39 @@ def test_priority_order():
         check(P[lo] < P[hi], f'priority {lo} < {hi}', f'({P.get(lo)} vs {P.get(hi)})')
 
 
+def test_goal_suppresses_done():
+    """When a Claude `/goal` keeps the session looping, its Stop hook payload
+    carries stop_hook_active=true; the Stop event must NOT report 'ready' (which
+    would latch a bogus ✅), but 'work'. A genuine stop (no such flag) is ready."""
+    import io
+    m = load()
+    orig = sys.stdin
+
+    def feed(payload):
+        sys.stdin = io.StringIO(payload)
+        try:
+            return m.goal_keeps_going()
+        finally:
+            sys.stdin = orig
+
+    # Goal active: the stop was blocked and the turn continued.
+    check(feed('{"hook_event_name":"Stop","stop_hook_active":true}') is True,
+          'goal: stop_hook_active true -> keeps going')
+    # Ordinary turn end: no goal in play.
+    check(feed('{"hook_event_name":"Stop","stop_hook_active":false}') is False,
+          'goal: stop_hook_active false -> real stop')
+    # Non-Stop hooks (and empty / malformed payloads) never carry the flag.
+    check(feed('{"hook_event_name":"UserPromptSubmit"}') is False,
+          'goal: missing flag -> false')
+    check(feed('') is False, 'goal: empty stdin -> false')
+    check(feed('not json') is False, 'goal: malformed stdin -> false')
+
+
 def main():
     print('tmux-agent-watch unit tests')
     for t in (test_classify, test_parse_remote_records, test_priority_order,
               test_remote_states_authoritative, test_parse_liveness_and_state,
-              test_screen_stale):
+              test_screen_stale, test_goal_suppresses_done):
         t()
     print(f'\n{_N - len(_FAILS)}/{_N} checks passed'
           + (f'; {len(_FAILS)} FAILED' if _FAILS else ''))
