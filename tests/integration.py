@@ -88,21 +88,22 @@ def test_native_not_false_stale():
         eq(st, 'work', 'native-backed observation exempt from frozen-screen stale')
 
 
-def _run_latch_scenario(m, s, win_seq):
+def _run_latch_scenario(m, s, win_seq, goal=False):
     """Drive run_watch with a scripted sequence of window states (monkeypatched
-    scan) in a helper thread; return the final @agentwatch_done for the window."""
+    scan) in a helper thread; return the final @agentwatch_done for the window.
+    goal=True sets the 4th tuple element (a /goal is active) on every step."""
     import threading
     import signal
     wl = dict(l.split() for l in s.tmux('list-windows', '-t', 't',
               '-F', '#{window_name} #{window_id}').stdout.strip().splitlines())
     W = wl['w']
-    state = {'win': {W: ('', 'r', False)}}
+    state = {'win': {W: ('', 'r', False, goal)}}
     m.scan = lambda socket, **kw: state['win']
     result = {}
 
     def driver():
         for st, reason in win_seq:
-            state['win'] = {W: (st, reason, False)}
+            state['win'] = {W: (st, reason, False, goal)}
             time.sleep(5)  # > DEMOTE_CONFIRM * INTERVAL
         result['done'] = s.tmux('show-option', '-w', '-t', W, '-qv',
                                 '@agentwatch_done').stdout.strip()
@@ -237,19 +238,22 @@ def test_emoji_map():
 def test_done_latch():
     """✅ latches on a real finish, not on denied/cancelled/error transitions."""
     scenarios = [
-        ([('work', 'r'), ('ready', 'r')],                 'on',  'work->ready finishes'),
-        ([('wait', 'r'), ('ready', 'r')],                 '',    'wait->ready (denied) no ✅'),
-        ([('work', 'r'), ('ready', 'r [interrupted]')],   '',    'cancelled turn no ✅'),
-        ([('work', 'r'), ('error', 'r'), ('ready', 'r')], '',    'error->ready no ✅'),
+        ([('work', 'r'), ('ready', 'r')],                 False, 'on',  'work->ready finishes'),
+        ([('wait', 'r'), ('ready', 'r')],                 False, '',    'wait->ready (denied) no ✅'),
+        ([('work', 'r'), ('ready', 'r [interrupted]')],   False, '',    'cancelled turn no ✅'),
+        ([('work', 'r'), ('error', 'r'), ('ready', 'r')], False, '',    'error->ready no ✅'),
+        # A /goal looping the agent: the work→ready blip is a loop iteration, not a
+        # finished task, so no ✅ while the "◎ /goal active" marker is up.
+        ([('work', 'r'), ('ready', 'r')],                 True,  '',    'work->ready under /goal no ✅'),
     ]
-    for seq, want, label in scenarios:
+    for seq, goal, want, label in scenarios:
         m = load()  # fresh module per scenario (run_watch holds a flock)
         with Server() as s:
             s.tmux('new-session', '-d', '-s', 't', '-n', 'w', '-x', '120', '-y', '30',
                    'exec sleep 600')
             s.tmux('new-window', '-d', '-n', 'other', 'exec sleep 600')
             s.tmux('select-window', '-t', 't:other')  # keep 'w' unfocused
-            got = _run_latch_scenario(m, s, seq)
+            got = _run_latch_scenario(m, s, seq, goal=goal)
         eq(got, want, f'done-latch: {label}')
 
 

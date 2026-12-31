@@ -335,6 +335,15 @@ ERROR = re.compile(r'(?im)^\s*(?:⎿\s*|[●•]\s*|✗\s*|✘\s*)?'
 CANCELLED = re.compile(r'(?im)^\s*(?:⎿\s*)?(?:interrupted|cancell?ed|aborted)\b'
                        r'|\binterrupted\b[^\n]*what should'
                        r'|request (?:was )?(?:cancell?ed|interrupted)')
+# A Claude Code `/goal` keeps the agent looping until its condition is met, so
+# the work→ready blip at each turn boundary is NOT a finished task — showing ✅
+# there is misleading. Claude renders a persistent "◎ /goal active (…)" marker
+# above the input box while a goal runs (documented indicator); it vanishes once
+# the goal is cleared or achieved. We detect that marker on the live screen and
+# suppress ✅ while it's present — so ✅ shows only for a goalless finish, or the
+# moment a goal completes (marker gone). Anchored on the ◎ sigil + "/goal active"
+# so a user merely typing "/goal" in the composer doesn't trip it.
+GOAL_ACTIVE = re.compile(r'◎\s*/goal\s+active')
 # A turn whose captured screen has not changed for this long is treated as ⚠️
 # stale (possibly hung): a live turn's spinner/timer animates every scan, so a
 # frozen screen means nothing is actually progressing. Tunable per tier with
@@ -1155,6 +1164,7 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
     pids = pane_process_ids(socket)
     windows = {}
     window_rdone = {}
+    window_goal = {}  # a pane in this window shows "◎ /goal active" → suppress ✅
     seen_panes = set()  # pane ids observed this scan, to prune stale_memory
     pane_info = []
     targets = {}
@@ -1187,6 +1197,8 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
         if cap.returncode != 0:
             cap = tmux_call(socket, 'capture-pane', '-a', '-p', '-t', pane)
         screen = cap.stdout if cap.returncode == 0 else ''
+        if screen and GOAL_ACTIVE.search(screen):
+            window_goal[window] = True
         agent_cmd = local_agent_descendant(pid)
         if native and not agent_cmd:
             # Lifecycle guard: the agent that set this native state has exited,
@@ -1245,6 +1257,8 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
                         if ncap.returncode != 0:
                             ncap = tmux_call(nested_sock, 'capture-pane', '-a', '-p', '-t', npane)
                         if ncap.returncode == 0:
+                            if GOAL_ACTIVE.search(ncap.stdout):
+                                window_goal[window] = True
                             npid = nested_pids.get(npane)
                             agent_cmd = local_agent_descendant(npid)
                             nstate, nreason = classify(ncap.stdout, nname + ' ' + agent_cmd, ncmd)
@@ -1345,8 +1359,10 @@ def scan(socket, show=False, remote_cache=None, force_remote=False, remote_memor
         for sk in list(stale_memory):
             if sk[1] not in seen_panes:  # pane closed/gone -> drop its freeze timer
                 stale_memory.pop(sk, None)
-    # Attach the mirrored-✅ flag (meaningful only when the tab's own state is idle).
-    return {w: (s, r, window_rdone.get(w, False) and s == 'ready')
+    # Attach the mirrored-✅ flag (meaningful only when the tab's own state is idle)
+    # and the goal-active flag (a /goal is looping this window → never latch ✅).
+    return {w: (s, r, window_rdone.get(w, False) and s == 'ready',
+                window_goal.get(w, False))
             for w, (s, r) in windows.items()}
 
 
@@ -1471,6 +1487,12 @@ def run_watch(socket):
                 # remote agent that finished), rather than a turn that ran here?
                 remote_done_map = {w: (v[2] if len(v) >= 3 else False)
                                    for w, v in windows.items()}
+                # A window whose agent is running a Claude /goal: the turn-end
+                # work→ready blip is a loop iteration, not a finished task, so
+                # don't latch ✅ for it. ✅ returns once the goal clears/completes
+                # (the "◎ /goal active" marker disappears, so this goes False).
+                goal_map = {w: (v[3] if len(v) >= 4 else False)
+                            for w, v in windows.items()}
                 for window in set(old) | set(windows):
                     desired = windows.get(window, ('',))[0]
                     current = old.get(window, '')
@@ -1489,7 +1511,8 @@ def run_watch(socket):
                             desired_reason = windows.get(window, ('', ''))[1]
                             if (desired == 'ready'
                                     and current in ('work', 'tool', 'subagents')
-                                    and '[interrupted]' not in desired_reason):
+                                    and '[interrupted]' not in desired_reason
+                                    and not goal_map.get(window, False)):
                                 set_done(socket, window, True)
                                 done_on.add(window)
                                 # Remember if it finished while you were focused on
@@ -1515,7 +1538,18 @@ def run_watch(socket):
                 present = set(old) | set(windows)
                 for window in present | done_on:
                     state = old.get(window, '')
-                    if state != 'ready':
+                    if goal_map.get(window, False):
+                        # A /goal is looping here: never show ✅, and drop any that
+                        # slipped through before the marker was seen. It can latch
+                        # again normally once the goal clears (marker gone).
+                        if window in done_on:
+                            set_done(socket, window, False)
+                            done_on.discard(window)
+                        done_seen.discard(window)
+                        done_fset.discard(window)
+                        done_remote.discard(window)
+                        done_ack.discard(window)
+                    elif state != 'ready':
                         if window in done_on:
                             set_done(socket, window, False)
                             done_on.discard(window)
@@ -1653,37 +1687,10 @@ def stop_watch(socket):
         set_state(socket, window, '')
 
 
-def goal_keeps_going():
-    """True when a Stop hook (e.g. an active Claude `/goal`) is keeping the
-    session running — Claude Code sets `stop_hook_active` in the Stop hook's
-    JSON payload once a stop has been blocked and the turn continued. Reads the
-    hook payload piped on stdin; harmless (returns False) for non-Stop hooks,
-    which don't carry the field, and when invoked interactively."""
-    try:
-        if sys.stdin is None or sys.stdin.isatty():
-            return False
-        raw = sys.stdin.read()
-    except (OSError, ValueError):
-        return False
-    if not raw or not raw.strip():
-        return False
-    try:
-        return bool(json.loads(raw).get('stop_hook_active'))
-    except (ValueError, TypeError):
-        return False
-
-
 def emit_event(state):
     """Called by locally-running Claude hooks, even with sanitized TMUX env."""
     if state not in ('ready', 'work', 'wait', 'clear'):
         return 0
-    # Under an active `/goal`, Claude keeps looping: the goal's own Stop hook
-    # blocks the stop and the turn resumes. The agent isn't done, so don't
-    # report 'ready' (which would latch a misleading ✅ done) — report 'work',
-    # because that's what it's actually doing. When the goal is cleared/met the
-    # real Stop arrives without stop_hook_active and 'ready' flows normally.
-    if state == 'ready' and goal_keeps_going():
-        state = 'work'
     sock, pane = find_hook_pane()
     if not pane:
         return 0

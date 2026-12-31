@@ -273,39 +273,35 @@ def test_priority_order():
         check(P[lo] < P[hi], f'priority {lo} < {hi}', f'({P.get(lo)} vs {P.get(hi)})')
 
 
-def test_goal_suppresses_done():
-    """When a Claude `/goal` keeps the session looping, its Stop hook payload
-    carries stop_hook_active=true; the Stop event must NOT report 'ready' (which
-    would latch a bogus ✅), but 'work'. A genuine stop (no such flag) is ready."""
-    import io
+def test_goal_active_marker():
+    """A Claude `/goal` keeps the agent looping, so its turn-end work→ready blip
+    must NOT latch ✅. The reliable signal is the documented persistent marker
+    "◎ /goal active (…)" Claude renders above the input box; GOAL_ACTIVE detects
+    it so the done-latch (run_watch) can suppress ✅ while it's present, and allow
+    ✅ again once it's gone (goalless finish, or the moment a goal completes)."""
     m = load()
-    orig = sys.stdin
-
-    def feed(payload):
-        sys.stdin = io.StringIO(payload)
-        try:
-            return m.goal_keeps_going()
-        finally:
-            sys.stdin = orig
-
-    # Goal active: the stop was blocked and the turn continued.
-    check(feed('{"hook_event_name":"Stop","stop_hook_active":true}') is True,
-          'goal: stop_hook_active true -> keeps going')
-    # Ordinary turn end: no goal in play.
-    check(feed('{"hook_event_name":"Stop","stop_hook_active":false}') is False,
-          'goal: stop_hook_active false -> real stop')
-    # Non-Stop hooks (and empty / malformed payloads) never carry the flag.
-    check(feed('{"hook_event_name":"UserPromptSubmit"}') is False,
-          'goal: missing flag -> false')
-    check(feed('') is False, 'goal: empty stdin -> false')
-    check(feed('not json') is False, 'goal: malformed stdin -> false')
+    g = m.GOAL_ACTIVE
+    # REAL capture: the marker as it renders, right-aligned above the composer.
+    goal_screen = (
+        '  ※ recap: finishing everything that needs no input from you.\n'
+        '                                        ◎ /goal active (9h)\n'
+        '────────────────────────────────────────────────────────────\n'
+        '❯ \n')
+    check(bool(g.search(goal_screen)), 'goal marker: detected on live screen')
+    # Spacing variant (no space after the sigil) still matches.
+    check(bool(g.search('◎/goal  active (2m)')), 'goal marker: tight spacing')
+    # Negatives: a user merely typing /goal in the composer must NOT trip it,
+    # nor must clearing it, nor an unrelated line mentioning a goal.
+    check(not g.search('❯ /goal active'), 'goal marker: typed /goal active (no ◎) ignored')
+    check(not g.search('❯ /goal clear'), 'goal marker: /goal clear ignored')
+    check(not g.search('● my goal is to finish the active task'), 'goal marker: prose ignored')
 
 
 def main():
     print('tmux-agent-watch unit tests')
     for t in (test_classify, test_parse_remote_records, test_priority_order,
               test_remote_states_authoritative, test_parse_liveness_and_state,
-              test_screen_stale, test_goal_suppresses_done):
+              test_screen_stale, test_goal_active_marker):
         t()
     print(f'\n{_N - len(_FAILS)}/{_N} checks passed'
           + (f'; {len(_FAILS)} FAILED' if _FAILS else ''))
