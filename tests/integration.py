@@ -233,6 +233,20 @@ def test_emoji_map():
         s.tmux('set', '-w', '@agentwatch_done', 'on')
         got = s.tmux('display-message', '-p', m.WINDOW_FLAG).stdout.strip()
         eq(got, '✅', 'emoji[ready+done]')
+        # asleep overlay on ready -> 😴 ...
+        s.tmux('set', '-wu', '@agentwatch_done')
+        s.tmux('set', '-w', '@agentwatch_asleep', 'on')
+        got = s.tmux('display-message', '-p', m.WINDOW_FLAG).stdout.strip()
+        eq(got, '😴', 'emoji[ready+asleep]')
+        # ... but ✅ done still wins over 😴.
+        s.tmux('set', '-w', '@agentwatch_done', 'on')
+        got = s.tmux('display-message', '-p', m.WINDOW_FLAG).stdout.strip()
+        eq(got, '✅', 'emoji[ready+asleep+done] -> ✅ wins')
+        # asleep is an overlay on ready only: an active state ignores it.
+        s.tmux('set', '-wu', '@agentwatch_done')
+        s.tmux('set', '-w', '@agentwatch_state', 'work')
+        got = s.tmux('display-message', '-p', m.WINDOW_FLAG).stdout.strip()
+        eq(got, '👨‍💻', 'emoji[work+asleep] -> work, asleep ignored')
 
 
 def test_done_latch():
@@ -311,6 +325,47 @@ def test_nonblocking_flash_while_probe_hangs():
               f'(blink samples={samples})')
 
 
+def test_asleep_after_idle():
+    """A window that stays 🧑‍🔧 ready past @agentwatch_asleep_after gets the 😴
+    overlay (@agentwatch_asleep=on); any activity clears it again."""
+    import threading
+    import signal
+    m = load()
+    with Server() as s:
+        s.tmux('new-session', '-d', '-s', 't', '-n', 'w', '-x', '80', '-y', '24',
+               'exec sleep 600')
+        s.tmux('new-window', '-d', '-n', 'other', 'exec sleep 600')
+        s.tmux('select-window', '-t', 't:other')       # keep 'w' unfocused
+        s.tmux('set', '-g', '@agentwatch_asleep_after', '3')  # seconds, for the test
+        wl = dict(l.split() for l in s.tmux('list-windows', '-t', 't',
+                  '-F', '#{window_name} #{window_id}').stdout.strip().splitlines())
+        W = wl['w']
+        st = {'win': {W: ('ready', 'r', False, False)}}
+        m.scan = lambda socket, **kw: st['win']
+        seen = {}
+
+        def asleep_flag():
+            return s.tmux('show-option', '-w', '-t', W, '-qv',
+                          '@agentwatch_asleep').stdout.strip()
+
+        def driver():
+            time.sleep(7)                  # > asleep_after, several scans
+            seen['idle'] = asleep_flag()
+            st['win'] = {W: ('work', 'r', False, False)}  # agent wakes up
+            time.sleep(4)
+            seen['active'] = asleep_flag()
+            s.tmux('kill-server')
+            os.kill(os.getpid(), signal.SIGINT)
+
+        threading.Thread(target=driver, daemon=True).start()
+        try:
+            m.run_watch(s.sock)
+        except KeyboardInterrupt:
+            pass
+    eq(seen.get('idle'), 'on', 'asleep: 😴 set after staying ready past threshold')
+    eq(seen.get('active'), '', 'asleep: cleared the moment the agent is active')
+
+
 def main():
     if not subprocess.run(['sh', '-c', 'command -v tmux'],
                           capture_output=True).returncode == 0:
@@ -319,7 +374,7 @@ def main():
     print('tmux-agent-watch integration tests')
     for t in (test_native_lifecycle_clear, test_native_not_false_stale,
               test_emoji_map, test_done_latch, test_done_clear_on_view,
-              test_mirror_lower_tier_ack,
+              test_mirror_lower_tier_ack, test_asleep_after_idle,
               test_nonblocking_flash_while_probe_hangs):
         t()
     print(f'\n{_N - len(_FAILS)}/{_N} checks passed'

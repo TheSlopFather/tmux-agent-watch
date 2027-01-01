@@ -297,11 +297,24 @@ def test_goal_active_marker():
     check(not g.search('● my goal is to finish the active task'), 'goal marker: prose ignored')
 
 
+def test_asleep_threshold_default():
+    """asleep_after_for falls back to ASLEEP_AFTER when the tmux option is unset
+    or unreadable (no server), and the 😴 overlay is wired into WINDOW_FLAG."""
+    m = load()
+    check(m.ASLEEP_AFTER > 0, 'asleep: positive default threshold')
+    # No reachable tmux server on this bogus socket -> default.
+    eq(m.asleep_after_for('/nonexistent/aw-test.sock'), m.ASLEEP_AFTER,
+       'asleep: unreadable option -> default')
+    check('@agentwatch_asleep' in m.WINDOW_FLAG and '😴' in m.WINDOW_FLAG,
+          'asleep: 😴 overlay present in WINDOW_FLAG')
+
+
 def main():
     print('tmux-agent-watch unit tests')
     for t in (test_classify, test_parse_remote_records, test_priority_order,
               test_remote_states_authoritative, test_parse_liveness_and_state,
-              test_screen_stale, test_goal_active_marker):
+              test_screen_stale, test_goal_active_marker,
+              test_asleep_threshold_default):
         t()
     print(f'\n{_N - len(_FAILS)}/{_N} checks passed'
           + (f'; {len(_FAILS)} FAILED' if _FAILS else ''))
