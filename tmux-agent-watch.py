@@ -38,10 +38,13 @@ CLAUDE_HOOK_MARKER = '.local/bin/tmux-agent-watch" event '
 MARK_START = '# >>> tmux-agent-watch base-only >>>'
 MARK_END = '# <<< tmux-agent-watch base-only <<<' 
 # Tab emoji, checked in display-priority order: ✋ wait, 💥 error, ⚠️ stale,
-# ⚙️ tool, 👨‍💻 work (generating), ⏳ subagents, 🔴 disconnected, ✅ done, 🧑‍🔧 ready. ✅ "done" is an
-# overlay carried by @agentwatch_done (set when the agent finished a turn) on top
-# of the ready state; it shows a steady ✅ until you've viewed the tab and
-# navigated away again (then it reverts to 🧑‍🔧 ready).
+# ⚙️ tool, 👨‍💻 work (generating), ⏳ subagents, 🔴 disconnected, ✅ done, 😴 asleep, 🧑‍🔧 ready.
+# ✅ "done" is an overlay carried by @agentwatch_done (set when the agent finished
+# a turn) on top of the ready state; it shows a steady ✅ until you've viewed the
+# tab and navigated away again (then it reverts to 🧑‍🔧 ready). 😴 "asleep" is a
+# second overlay (@agentwatch_asleep) on ready: a window that has sat 🧑‍🔧 ready,
+# with nothing happening, for a long time (ASLEEP_AFTER) is dormant. ✅ still wins
+# over 😴, so an unseen finish never hides behind the sleeper.
 WINDOW_FLAG = ('#{?#{==:#{@agentwatch_state},wait}, ✋,'
                '#{?#{==:#{@agentwatch_state},error}, 💥,'
                '#{?#{==:#{@agentwatch_state},stale}, ⚠️,'
@@ -50,7 +53,8 @@ WINDOW_FLAG = ('#{?#{==:#{@agentwatch_state},wait}, ✋,'
                '#{?#{==:#{@agentwatch_state},subagents}, ⏳,'
                '#{?#{==:#{@agentwatch_state},disconnected}, 🔴,'
                '#{?#{==:#{@agentwatch_done},on}, ✅,'
-               '#{?#{==:#{@agentwatch_state},ready}, 🧑‍🔧,}}}}}}}}}')
+               '#{?#{&&:#{==:#{@agentwatch_state},ready},#{==:#{@agentwatch_asleep},on}}, 😴,'
+               '#{?#{==:#{@agentwatch_state},ready}, 🧑‍🔧,}}}}}}}}}}')
 # Flashing is reserved for information you must act on NOW: an agent waiting on
 # you (state==wait) or one that errored/crashed (state==error). The busy and ✅
 # done states are informational, so they do NOT flash. Rather than the SGR blink
@@ -349,6 +353,12 @@ GOAL_ACTIVE = re.compile(r'◎\s*/goal\s+active')
 # frozen screen means nothing is actually progressing. Tunable per tier with
 # `tmux set -g @agentwatch_stale_after <seconds>`; 0 disables staleness.
 STALE_AFTER = 180.0
+# A window that has sat idle (🧑‍🔧 ready, nothing happening) for this long is
+# shown as 😴 asleep — a dormant agent you can safely ignore. Measured at the
+# base from how long the rolled-up window has stayed ready, so it covers local
+# AND remote agents alike. Tunable per tier with
+# `tmux set -g @agentwatch_asleep_after <seconds>`; 0 disables the 😴 overlay.
+ASLEEP_AFTER = 1800.0
 
 
 def tmux_args(socket=None):
@@ -424,6 +434,15 @@ def set_done(socket, window, on):
         tmux_call(socket, 'set-option', '-w', '-t', window, '@agentwatch_done', 'on')
     else:
         tmux_call(socket, 'set-option', '-wu', '-t', window, '@agentwatch_done')
+
+
+def set_asleep(socket, window, on):
+    """Mark/clear a window as 😴 dormant (idle past ASLEEP_AFTER). An overlay on
+    the ready state, like @agentwatch_done; never flashes."""
+    if on:
+        tmux_call(socket, 'set-option', '-w', '-t', window, '@agentwatch_asleep', 'on')
+    else:
+        tmux_call(socket, 'set-option', '-wu', '-t', window, '@agentwatch_asleep')
 
 
 def window_flags(socket):
@@ -1396,6 +1415,20 @@ def stale_after_for(socket):
     return STALE_AFTER
 
 
+def asleep_after_for(socket):
+    """Per-tier override of the 😴 asleep threshold (seconds), live-tunable with:
+        tmux set -g @agentwatch_asleep_after <seconds>   (0 disables 😴)
+    Falls back to the ASLEEP_AFTER default when unset or invalid."""
+    out = tmux_call(socket, 'show-option', '-gv', '@agentwatch_asleep_after')
+    try:
+        val = float(out.stdout.strip())
+        if val >= 0:
+            return val
+    except (ValueError, AttributeError):
+        pass
+    return ASLEEP_AFTER
+
+
 def run_watch(socket):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     path = state_file(socket)
@@ -1427,6 +1460,8 @@ def run_watch(socket):
         done_remote = set()  # ✅ mirrored from an upper tier; tracks that tier
         done_ack = set()     # mirrors you've acked here (viewed+left this lower tab);
                              # stay suppressed until the upper tier clears or new work
+        ready_since = {}     # window -> monotonic time it most recently became ready
+        asleep_on = set()    # windows currently flagged 😴 asleep
         hard_failures = 0
         blink_phase = False
 
@@ -1604,6 +1639,32 @@ def run_watch(socket):
                 done_fset &= done_on
                 done_remote &= present
                 done_ack &= present
+                # 😴 asleep overlay: a window that has stayed 🧑‍🔧 ready, with
+                # nothing else happening, for ASLEEP_AFTER seconds is dormant.
+                # Purely a display overlay on ready (the base state is untouched),
+                # keyed off how long the rolled-up window has been ready here, so
+                # it covers remote agents too (a long-idle tier rolls up as a
+                # steadily-ready window). ✅ done still wins in WINDOW_FLAG.
+                asleep_after = asleep_after_for(socket)
+                now_loop = time.monotonic()
+                for window in present:
+                    if old.get(window, '') == 'ready':
+                        since = ready_since.setdefault(window, now_loop)
+                        asleep = bool(asleep_after) and (now_loop - since) >= asleep_after
+                    else:
+                        ready_since.pop(window, None)
+                        asleep = False
+                    if asleep and window not in asleep_on:
+                        set_asleep(socket, window, True)
+                        asleep_on.add(window)
+                    elif not asleep and window in asleep_on:
+                        set_asleep(socket, window, False)
+                        asleep_on.discard(window)
+                for window in list(asleep_on):  # prune closed windows
+                    if window not in present:
+                        set_asleep(socket, window, False)
+                        asleep_on.discard(window)
+                        ready_since.pop(window, None)
                 # Flash only what you must act on NOW: an agent waiting on you
                 # (✋ wait) or one that errored (💥). Toggle the reverse-video phase
                 # every BLINK_PERIOD across the inter-scan gap. The busy states and
@@ -1630,6 +1691,7 @@ def run_watch(socket):
                 for window in old:
                     set_state(socket, window, '')
                     set_done(socket, window, False)
+                    set_asleep(socket, window, False)
                 tmux_call(socket, 'set-option', '-gu', '@agentwatch_blink')
             try:
                 if path.read_text().strip() == str(os.getpid()):
