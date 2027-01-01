@@ -61,7 +61,9 @@ flowchart TD
 ```
 
 State rolls **down** each hop — every tab inherits the most-urgent agent above it:
-✋ wait &nbsp;>&nbsp; 💥 error &nbsp;>&nbsp; ⚠️ stale &nbsp;>&nbsp; ⚙️ tool &nbsp;>&nbsp; 👨‍💻 work &nbsp;>&nbsp; ⏳ subagents &nbsp;>&nbsp; ✅ done &nbsp;>&nbsp; 🧑‍🔧 ready
+✋ wait &nbsp;>&nbsp; 💥 error &nbsp;>&nbsp; ⚠️ stale &nbsp;>&nbsp; ⚙️ tool &nbsp;>&nbsp; 👨‍💻 work &nbsp;>&nbsp; ⏳ subagents &nbsp;>&nbsp; 🔴 disconnected &nbsp;>&nbsp; ✅ done &nbsp;>&nbsp; 🧑‍🔧 ready &nbsp;→&nbsp; 😴 asleep
+
+(✅ done and 😴 asleep are overlays on the idle 🧑‍🔧 ready state: ✅ after a turn finishes until you look, 😴 after a long idle. 🔴 disconnected marks a tier whose monitoring link is down.)
 
 ## How it works
 

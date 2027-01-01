@@ -2199,7 +2199,7 @@ def install(uninstall=False):
         else:
             print('Watcher will start automatically when you start tmux.')
         print('Indicators: ✋ input needed (flashes); 💥 errored (flashes); ⚠️ stale/hung; '
-              '⚙️ running a tool; 👨‍💻 working; ⏳ waiting on sub-agents; ✅ just finished (until you look); 🧑‍🔧 ready/idle.')
+              '⚙️ running a tool; 👨‍💻 working; ⏳ waiting on sub-agents; ✅ just finished (until you look); 🧑‍🔧 ready/idle; 😴 idle a long while.')
         print('Local Claude Code: native hooks installed; restart Claude to load them.' if updated_hooks else 'Local Claude Code: native hook configuration unchanged or unavailable.')
         print('Remote nested tmux: inspects hidden windows, with per-pane agent process identification.')
         print(f'Diagnostics: taw check  ·  Push a remote tier: taw push user@host')
